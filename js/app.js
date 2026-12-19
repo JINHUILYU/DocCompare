@@ -1,0 +1,1644 @@
+/**
+ * DocCompare Interactive Controller & Renderer
+ */
+(function (global) {
+  'use strict';
+
+  const { parseFileInput, parseDelimitedText, parseMarkdownBlocks } = global.DocParsers;
+  const { diffTables, diffDocuments, diffTextLines } = global.DiffEngine;
+
+  const state = {
+    leftDoc: null,
+    rightDoc: null,
+    layout: 'split', // 'split' | 'unified'
+    docView: 'structured', // 'structured' | 'source' (for Word / Markdown)
+    wordWrap: true,
+    onlyDiff: false,
+    hideSameCols: false,
+    ignoreWhitespace: false,
+    prettyJson: true,
+    hasHeader: true,
+    keyColValue: 'auto', // 'auto' | 'positional' | 'col:0' ...
+    colWidthPreset: 'auto', // 'auto' | 'wide' | 'compact'
+    customColWidths: new Map(), // colKey -> px
+    activeSheetIndex: 0,
+    pairedSheets: [], // [{ name, rowsA, rowsB, diffCache }]
+    searchQuery: '',
+    expandedHunks: new Set(),
+    diffAnchors: [], // DOM elements for prev/next diff navigation
+    activeDiffIdx: -1,
+    outlineVisible: false,
+    currentResult: null,
+  };
+
+  // DOM References
+  const el = {
+    appShell: document.getElementById('appShell'),
+    leftSlot: document.getElementById('leftSlot'),
+    rightSlot: document.getElementById('rightSlot'),
+    leftFileName: document.getElementById('leftFileName'),
+    rightFileName: document.getElementById('rightFileName'),
+    leftFileMeta: document.getElementById('leftFileMeta'),
+    rightFileMeta: document.getElementById('rightFileMeta'),
+    leftFileInput: document.getElementById('leftFileInput'),
+    rightFileInput: document.getElementById('rightFileInput'),
+    multiFileInput: document.getElementById('multiFileInput'),
+    swapBtn: document.getElementById('swapBtn'),
+    pasteModalBtn: document.getElementById('pasteModalBtn'),
+    welcomePasteBtn: document.getElementById('welcomePasteBtn'),
+    pickBothBtn: document.getElementById('pickBothBtn'),
+    exportHtmlBtn: document.getElementById('exportHtmlBtn'),
+    themeToggleBtn: document.getElementById('themeToggleBtn'),
+    layoutSegmented: document.getElementById('layoutSegmented'),
+    docViewGroup: document.getElementById('docViewGroup'),
+    docViewSegmented: document.getElementById('docViewSegmented'),
+    wrapToggle: document.getElementById('wrapToggle'),
+    wrapChip: document.getElementById('wrapChip'),
+    onlyDiffToggle: document.getElementById('onlyDiffToggle'),
+    onlyDiffChip: document.getElementById('onlyDiffChip'),
+    hideSameColsToggle: document.getElementById('hideSameColsToggle'),
+    hideSameColsChip: document.getElementById('hideSameColsChip'),
+    ignoreWsToggle: document.getElementById('ignoreWsToggle'),
+    ignoreWsChip: document.getElementById('ignoreWsChip'),
+    prettyJsonToggle: document.getElementById('prettyJsonToggle'),
+    prettyJsonChip: document.getElementById('prettyJsonChip'),
+    tableControlsGroup: document.getElementById('tableControlsGroup'),
+    keyColSelect: document.getElementById('keyColSelect'),
+    colWidthPreset: document.getElementById('colWidthPreset'),
+    headerRowToggle: document.getElementById('headerRowToggle'),
+    headerRowChip: document.getElementById('headerRowChip'),
+    outlineToggleBtn: document.getElementById('outlineToggleBtn'),
+    outlineSidebar: document.getElementById('outlineSidebar'),
+    outlineList: document.getElementById('outlineList'),
+    outlineCount: document.getElementById('outlineCount'),
+    searchInput: document.getElementById('searchInput'),
+    prevDiffBtn: document.getElementById('prevDiffBtn'),
+    nextDiffBtn: document.getElementById('nextDiffBtn'),
+    diffCursorLabel: document.getElementById('diffCursorLabel'),
+    statsBar: document.getElementById('statsBar'),
+    sheetsBar: document.getElementById('sheetsBar'),
+    welcomeState: document.getElementById('welcomeState'),
+    welcomeDropCard: document.getElementById('welcomeDropCard'),
+    diffRenderRoot: document.getElementById('diffRenderRoot'),
+    pasteModal: document.getElementById('pasteModal'),
+    closePasteModalBtn: document.getElementById('closePasteModalBtn'),
+    cancelPasteBtn: document.getElementById('cancelPasteBtn'),
+    confirmPasteBtn: document.getElementById('confirmPasteBtn'),
+    pasteLeftArea: document.getElementById('pasteLeftArea'),
+    pasteRightArea: document.getElementById('pasteRightArea'),
+    pasteFormatSelect: document.getElementById('pasteFormatSelect'),
+  };
+
+  function escapeHtml(str) {
+    if (!str) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function renderTextWithQueryHighlight(rawText, query) {
+    const s = rawText == null ? '' : String(rawText);
+    if (!s) return '';
+    if (!query) return escapeHtml(s);
+    const qLower = query.toLowerCase();
+    const sLower = s.toLowerCase();
+    let idx = 0;
+    let out = '';
+    while (idx < s.length) {
+      const hit = sLower.indexOf(qLower, idx);
+      if (hit === -1) {
+        out += escapeHtml(s.slice(idx));
+        break;
+      }
+      if (hit > idx) out += escapeHtml(s.slice(idx, hit));
+      out += `<mark class="kw-hit">${escapeHtml(s.slice(hit, hit + query.length))}</mark>`;
+      idx = hit + query.length;
+    }
+    return out;
+  }
+
+  function renderTokensHtml(tokens, viewSide, query) {
+    if (!tokens || tokens.length === 0) return '';
+    let html = '';
+    for (const seg of tokens) {
+      if (viewSide === 'left' && seg.op === 'insert') continue;
+      if (viewSide === 'right' && seg.op === 'delete') continue;
+      const inner = renderTextWithQueryHighlight(seg.text, query);
+      if (seg.op === 'equal') {
+        html += inner;
+      } else if (seg.op === 'delete') {
+        html +=
+          viewSide === 'unified'
+            ? `<del class="diff-del">${inner}</del>`
+            : `<span class="diff-del-side">${inner}</span>`;
+      } else if (seg.op === 'insert') {
+        html +=
+          viewSide === 'unified'
+            ? `<ins class="diff-ins">${inner}</ins>`
+            : `<span class="diff-ins-side">${inner}</span>`;
+      }
+    }
+    return html;
+  }
+
+  function updateSlotUI(side, doc) {
+    const slot = side === 'left' ? el.leftSlot : el.rightSlot;
+    const nameEl = side === 'left' ? el.leftFileName : el.rightFileName;
+    const metaEl = side === 'left' ? el.leftFileMeta : el.rightFileMeta;
+    if (!doc) {
+      slot.classList.remove('loaded');
+      nameEl.classList.add('placeholder');
+      nameEl.textContent = side === 'left' ? '点击选择或拖入旧版文件...' : '点击选择或拖入新版文件...';
+      metaEl.textContent = '';
+      return;
+    }
+    slot.classList.add('loaded');
+    nameEl.classList.remove('placeholder');
+    nameEl.textContent = doc.fileName;
+    nameEl.title = doc.fileName;
+    if (doc.kind === 'table') {
+      const totalRows = doc.sheets.reduce((acc, s) => acc + s.rows.length, 0);
+      metaEl.textContent = `${doc.formatLabel} · ${doc.sheets.length} 表 / ${totalRows} 行`;
+    } else if (doc.kind === 'document') {
+      metaEl.textContent = `${doc.formatLabel} · ${doc.blocks.length} 段/表`;
+    } else {
+      const lineCnt = doc.text ? doc.text.split('\n').length : 0;
+      metaEl.textContent = `${doc.formatLabel} · ${lineCnt} 行`;
+    }
+  }
+
+  async function loadSingleFile(side, file) {
+    try {
+      const parsed = await parseFileInput(file);
+      if (side === 'left') state.leftDoc = parsed;
+      else state.rightDoc = parsed;
+      updateSlotUI(side, parsed);
+      state.activeSheetIndex = 0;
+      state.customColWidths.clear();
+      state.keyColValue = 'auto';
+      state.expandedHunks.clear();
+      if (state.leftDoc && state.rightDoc) {
+        recomputeAndRender(true);
+      }
+    } catch (err) {
+      alert(`解析文件 "${file.name}" 失败：\n${err.message || err}`);
+    }
+  }
+
+  async function loadTwoFiles(fileA, fileB) {
+    try {
+      const [docA, docB] = await Promise.all([parseFileInput(fileA), parseFileInput(fileB)]);
+      state.leftDoc = docA;
+      state.rightDoc = docB;
+      updateSlotUI('left', docA);
+      updateSlotUI('right', docB);
+      state.activeSheetIndex = 0;
+      state.customColWidths.clear();
+      state.keyColValue = 'auto';
+      state.expandedHunks.clear();
+      recomputeAndRender(true);
+    } catch (err) {
+      alert(`文件解析失败：\n${err.message || err}`);
+    }
+  }
+
+  /**
+   * Decide effective comparison mode given leftDoc and rightDoc.
+   * Returns 'table' | 'document' | 'text'
+   */
+  function resolveComparisonMode() {
+    const a = state.leftDoc;
+    const b = state.rightDoc;
+    if (!a || !b) return null;
+
+    if (a.kind === 'table' && b.kind === 'table') {
+      return 'table';
+    }
+    const bothStructuredCapable =
+      (a.kind === 'document' || a.kind === 'markdown') &&
+      (b.kind === 'document' || b.kind === 'markdown');
+    if (bothStructuredCapable) {
+      return state.docView === 'structured' ? 'document' : 'text';
+    }
+    return 'text';
+  }
+
+  function extractPlainTextForDoc(doc) {
+    if (!doc) return '';
+    if (doc.kind === 'text' && doc.ext === 'json' && state.prettyJson && doc.prettyJson) {
+      return doc.prettyJson;
+    }
+    if (doc.text != null) return doc.text;
+    if (doc.kind === 'table') {
+      return doc.sheets
+        .map(
+          (sh) =>
+            `=== [${sh.name}] ===\n` +
+            sh.rows.map((r) => r.map((c) => c.replace(/\n/g, ' ↵ ')).join('\t')).join('\n')
+        )
+        .join('\n\n');
+    }
+    return '';
+  }
+
+  /**
+   * Pair sheets across two Table documents by name (or single-sheet fallback).
+   */
+  function buildPairedSheets(docA, docB) {
+    const sheetsA = docA.sheets || [];
+    const sheetsB = docB.sheets || [];
+    if (sheetsA.length === 1 && sheetsB.length === 1) {
+      const title =
+        sheetsA[0].name === sheetsB[0].name
+          ? sheetsB[0].name
+          : `${sheetsA[0].name} ↔ ${sheetsB[0].name}`;
+      return [{ name: title, rowsA: sheetsA[0].rows, rowsB: sheetsB[0].rows }];
+    }
+
+    const usedB = new Set();
+    const pairs = [];
+    for (const sa of sheetsA) {
+      const matchIdx = sheetsB.findIndex(
+        (sb, idx) => !usedB.has(idx) && sb.name.trim().toLowerCase() === sa.name.trim().toLowerCase()
+      );
+      if (matchIdx !== -1) {
+        usedB.add(matchIdx);
+        pairs.push({ name: sheetsB[matchIdx].name, rowsA: sa.rows, rowsB: sheetsB[matchIdx].rows });
+      } else {
+        pairs.push({ name: `${sa.name} (仅旧版)`, rowsA: sa.rows, rowsB: [] });
+      }
+    }
+    sheetsB.forEach((sb, idx) => {
+      if (!usedB.has(idx)) {
+        pairs.push({ name: `${sb.name} (仅新版)`, rowsA: [], rowsB: sb.rows });
+      }
+    });
+    return pairs;
+  }
+
+  function updateToolbarVisibility(effectiveMode) {
+    const a = state.leftDoc;
+    const b = state.rightDoc;
+    const isTable = effectiveMode === 'table';
+    const canStructuredDoc =
+      a &&
+      b &&
+      (a.kind === 'document' || a.kind === 'markdown') &&
+      (b.kind === 'document' || b.kind === 'markdown');
+    const hasJson =
+      a && b && ((a.ext === 'json' && a.prettyJson) || (b.ext === 'json' && b.prettyJson));
+
+    el.tableControlsGroup.classList.toggle('hidden', !isTable);
+    el.hideSameColsChip.classList.toggle('hidden', !isTable);
+    el.sheetsBar.classList.toggle('hidden', !(isTable && state.pairedSheets.length > 1));
+    el.docViewGroup.classList.toggle('hidden', !canStructuredDoc);
+    el.prettyJsonChip.classList.toggle('hidden', !hasJson);
+  }
+
+  function parseKeyColOption() {
+    if (state.keyColValue === 'auto') return 'auto';
+    if (state.keyColValue === 'positional') return 'positional';
+    if (state.keyColValue.startsWith('col:')) {
+      const n = parseInt(state.keyColValue.slice(4), 10);
+      return Number.isFinite(n) ? n : 'auto';
+    }
+    return 'auto';
+  }
+
+  function populateKeyColSelect(columns) {
+    const prev = state.keyColValue;
+    let html =
+      '<option value="auto">行对齐: 智能相似度 (推荐)</option>' +
+      '<option value="positional">行对齐: 按行号逐行</option>';
+    columns.forEach((col, idx) => {
+      const label = escapeHtml(col.title.length > 18 ? col.title.slice(0, 18) + '…' : col.title);
+      html += `<option value="col:${idx}">主键列: [${col.letter}] ${label}</option>`;
+    });
+    el.keyColSelect.innerHTML = html;
+    if ([...el.keyColSelect.options].some((o) => o.value === prev)) {
+      el.keyColSelect.value = prev;
+    } else {
+      state.keyColValue = 'auto';
+      el.keyColSelect.value = 'auto';
+    }
+  }
+
+  function renderStatsPills(stats, extraNote) {
+    if (!stats) {
+      el.statsBar.innerHTML = '';
+      return;
+    }
+    const mod = stats.modifiedRows != null ? stats.modifiedRows : stats.modifiedBlocks || 0;
+    const ins = stats.addedRows != null ? stats.addedRows : stats.addedBlocks || 0;
+    const del = stats.removedRows != null ? stats.removedRows : stats.removedBlocks || 0;
+    const eq = stats.unchangedRows != null ? stats.unchangedRows : stats.unchangedBlocks || 0;
+    let html = '';
+    if (extraNote) {
+      html += `<span style="color:var(--text-muted);font-size:11.5px;margin-right:4px;">${escapeHtml(extraNote)}</span>`;
+    }
+    if (mod + ins + del === 0) {
+      html += `<span class="stat-pill ins">✓ 内容完全一致 (${eq})</span>`;
+    } else {
+      html += `<span class="stat-pill mod">修改 ${mod}</span>`;
+      html += `<span class="stat-pill ins">新增 ${ins}</span>`;
+      html += `<span class="stat-pill del">删除 ${del}</span>`;
+      html += `<span class="stat-pill eq">相同 ${eq}</span>`;
+    }
+    el.statsBar.innerHTML = html;
+  }
+
+  function renderOutline(outlineItems) {
+    if (!outlineItems || outlineItems.length === 0) {
+      el.outlineToggleBtn.classList.add('hidden');
+      el.outlineSidebar.classList.add('hidden');
+      return;
+    }
+    el.outlineToggleBtn.classList.remove('hidden');
+    el.outlineSidebar.classList.toggle('hidden', !state.outlineVisible);
+    el.outlineCount.textContent = `${outlineItems.length} 节`;
+
+    el.outlineList.innerHTML = outlineItems
+      .map((item) => {
+        const indent = Math.max(0, (item.level - 1) * 12);
+        return `<div class="outline-item" data-target-idx="${item.index}" style="padding-left:${8 + indent}px;" title="${escapeHtml(item.title)}">
+          <span class="outline-dot ${item.status}"></span>
+          <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(item.title)}</span>
+        </div>`;
+      })
+      .join('');
+
+    el.outlineList.querySelectorAll('.outline-item').forEach((node) => {
+      node.addEventListener('click', () => {
+        const idx = node.getAttribute('data-target-idx');
+        const target = el.diffRenderRoot.querySelector(`[data-item-index="${idx}"]`);
+        if (target) {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      });
+    });
+  }
+
+  /**
+   * Smart column width calculation based on actual cell line lengths & multiline depth.
+   */
+  function computeColumnWidths(tableDiff, visibleCols) {
+    const preset = state.colWidthPreset;
+    const widths = new Map();
+    for (const col of visibleCols) {
+      if (state.customColWidths.has(col.colKey)) {
+        widths.set(col.colKey, state.customColWidths.get(col.colKey));
+        continue;
+      }
+      const cIdx = col.colKey;
+      let maxVisualChars = Math.min(24, (col.title || '').length * 1.8 + 4);
+      let maxTotalChars = 0;
+
+      // Sample up to 250 rows to gauge ideal reading width
+      const limit = Math.min(tableDiff.rows.length, 250);
+      for (let r = 0; r < limit; r++) {
+        const cell = tableDiff.rows[r].cells[cIdx];
+        if (!cell) continue;
+        const sample = (cell.valB || '').length >= (cell.valA || '').length ? cell.valB : cell.valA;
+        if (!sample) continue;
+        if (sample.length > maxTotalChars) maxTotalChars = sample.length;
+        const lines = sample.split('\n');
+        for (const ln of lines) {
+          // Estimate visual width (CJK ~ 1.75x ASCII)
+          let vis = 0;
+          for (let k = 0; k < ln.length && vis < 120; k++) {
+            vis += ln.charCodeAt(k) > 255 ? 1.75 : 1;
+          }
+          if (vis > maxVisualChars) maxVisualChars = vis;
+        }
+      }
+
+      let px;
+      if (preset === 'compact') {
+        px = Math.max(84, Math.min(300, Math.round(maxVisualChars * 7.5 + 24)));
+      } else if (preset === 'wide') {
+        px =
+          maxTotalChars > 120
+            ? Math.max(460, Math.min(760, Math.round(maxVisualChars * 9.5 + 40)))
+            : Math.max(105, Math.min(420, Math.round(maxVisualChars * 9 + 28)));
+      } else {
+        // 'auto' balanced preset: narrow columns stay compact, long multiline text columns get 420~560px
+        if (maxTotalChars > 160) {
+          px = state.layout === 'unified' ? 540 : 440;
+        } else if (maxTotalChars > 60) {
+          px = Math.min(380, Math.max(240, Math.round(maxVisualChars * 8.5 + 28)));
+        } else {
+          px = Math.max(92, Math.min(240, Math.round(maxVisualChars * 8.5 + 26)));
+        }
+      }
+      widths.set(col.colKey, px);
+    }
+    return widths;
+  }
+
+  function rowMatchesQuery(cells, queryLower) {
+    if (!queryLower) return true;
+    for (const cell of cells) {
+      if (
+        (cell.valA && cell.valA.toLowerCase().includes(queryLower)) ||
+        (cell.valB && cell.valB.toLowerCase().includes(queryLower))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Synchronize paired <tr> row heights across left & right split table panes
+   * so multiline wrapped cells stay strictly aligned horizontally.
+   */
+  let syncHeightRaf = 0;
+  function syncSplitTableRowHeights() {
+    if (syncHeightRaf) cancelAnimationFrame(syncHeightRaf);
+    syncHeightRaf = requestAnimationFrame(() => {
+      const leftTable = el.diffRenderRoot.querySelector('table[data-pane="left"]');
+      const rightTable = el.diffRenderRoot.querySelector('table[data-pane="right"]');
+      if (!leftTable || !rightTable) return;
+
+      const leftRows = leftTable.querySelectorAll('tr[data-sync-row]');
+      const rightRows = rightTable.querySelectorAll('tr[data-sync-row]');
+      const count = Math.min(leftRows.length, rightRows.length);
+
+      // Step 1: reset explicit heights to measure natural wrapped content height
+      for (let i = 0; i < count; i++) {
+        leftRows[i].style.height = '';
+        rightRows[i].style.height = '';
+      }
+      // Step 2: batch read natural heights
+      const heights = new Array(count);
+      for (let i = 0; i < count; i++) {
+        heights[i] = Math.max(leftRows[i].offsetHeight, rightRows[i].offsetHeight);
+      }
+      // Step 3: batch write unified heights
+      for (let i = 0; i < count; i++) {
+        const h = `${heights[i]}px`;
+        leftRows[i].style.height = h;
+        rightRows[i].style.height = h;
+      }
+    });
+  }
+
+  function bindColumnResizers(rootContainer, tableDiff, visibleCols) {
+    const resizers = rootContainer.querySelectorAll('.col-resizer');
+    resizers.forEach((handle) => {
+      const colKey = parseInt(handle.getAttribute('data-col-key'), 10);
+
+      handle.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        state.customColWidths.delete(colKey);
+        const fresh = computeColumnWidths(tableDiff, visibleCols).get(colKey) || 180;
+        rootContainer.querySelectorAll(`col[data-col-key="${colKey}"]`).forEach((c) => {
+          c.style.width = `${fresh}px`;
+        });
+        if (state.layout === 'split') syncSplitTableRowHeights();
+      });
+
+      handle.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const colEls = rootContainer.querySelectorAll(`col[data-col-key="${colKey}"]`);
+        if (colEls.length === 0) return;
+        const startX = e.clientX;
+        const startWidth = parseInt(colEls[0].style.width, 10) || colEls[0].offsetWidth || 160;
+        handle.classList.add('resizing');
+
+        function onMove(ev) {
+          const newW = Math.max(64, startWidth + (ev.clientX - startX));
+          state.customColWidths.set(colKey, newW);
+          colEls.forEach((c) => {
+            c.style.width = `${newW}px`;
+          });
+        }
+
+        function onUp() {
+          handle.classList.remove('resizing');
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          if (state.layout === 'split') syncSplitTableRowHeights();
+        }
+
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      });
+    });
+  }
+
+  /**
+   * Build HTML table string for either unified or single side of split table.
+   */
+  function buildTableHtml(tableDiff, visibleCols, widthsMap, modeSide, query) {
+    const rowNumWidth = modeSide === 'unified' ? 78 : 52;
+    let colgroup = `<colgroup><col style="width:${rowNumWidth}px;" />`;
+    for (const col of visibleCols) {
+      const w = widthsMap.get(col.colKey) || 180;
+      colgroup += `<col data-col-key="${col.colKey}" style="width:${w}px;" />`;
+    }
+    colgroup += '</colgroup>';
+
+    let thead = `<thead><tr data-sync-row="head"><th class="rownum-col">#</th>`;
+    for (const col of visibleCols) {
+      const dot = col.hasDiff ? '<span class="col-diff-dot" title="该列存在差异"></span>' : '';
+      const statusBadge =
+        col.status === 'left-only'
+          ? '<span class="slot-tag left" style="font-size:10px;padding:0 4px;">删列</span>'
+          : col.status === 'right-only'
+          ? '<span class="slot-tag right" style="font-size:10px;padding:0 4px;">新列</span>'
+          : '';
+      thead += `<th title="${escapeHtml(col.title)} (拖拽右边缘可调宽，双击重置)">
+        <div class="th-inner">
+          <span class="col-letter">${col.letter}</span>
+          ${dot}
+          ${statusBadge}
+          <span class="col-title">${escapeHtml(col.title)}</span>
+        </div>
+        <div class="col-resizer" data-col-key="${col.colKey}"></div>
+      </th>`;
+    }
+    thead += '</tr></thead>';
+
+    const queryLower = query ? query.toLowerCase() : '';
+    let tbody = '<tbody>';
+    let renderedCount = 0;
+
+    for (const row of tableDiff.rows) {
+      if (state.onlyDiff && row.status === 'equal') continue;
+      if (queryLower && !rowMatchesQuery(row.cells, queryLower)) continue;
+      renderedCount++;
+
+      const isDiffRow = row.status !== 'equal';
+      const diffAttr = isDiffRow ? `data-diff-anchor="${row.pairIndex}"` : '';
+      const rowClass = `row-${row.status}`;
+
+      let rowNumLabel = '';
+      if (modeSide === 'unified') {
+        const a = row.rowNumA != null ? row.rowNumA : '·';
+        const b = row.rowNumB != null ? row.rowNumB : '·';
+        rowNumLabel = a === b ? `${a}` : `${a}→${b}`;
+      } else if (modeSide === 'left') {
+        rowNumLabel = row.rowNumA != null ? `${row.rowNumA}` : '';
+      } else {
+        rowNumLabel = row.rowNumB != null ? `${row.rowNumB}` : '';
+      }
+
+      tbody += `<tr class="${rowClass}" data-sync-row="${row.pairIndex}" data-pair-idx="${row.pairIndex}" ${diffAttr}>`;
+      tbody += `<td class="rownum-col">${rowNumLabel}</td>`;
+
+      const isMissingSide =
+        (modeSide === 'left' && row.status === 'added') ||
+        (modeSide === 'right' && row.status === 'removed');
+
+      for (const col of visibleCols) {
+        const cell = row.cells[col.colKey];
+        if (isMissingSide) {
+          tbody += '<td class="cell-missing-row"><div class="cell-body"></div></td>';
+          continue;
+        }
+
+        let tdClass = '';
+        let cellHtml = '';
+
+        if (modeSide === 'unified') {
+          if (cell.status === 'modified') {
+            tdClass = 'cell-modified';
+            cellHtml = renderTokensHtml(cell.tokens, 'unified', query);
+          } else if (cell.status === 'removed') {
+            tdClass = 'cell-removed';
+            cellHtml = renderTokensHtml(cell.tokens, 'unified', query);
+          } else if (cell.status === 'added') {
+            tdClass = 'cell-added';
+            cellHtml = renderTokensHtml(cell.tokens, 'unified', query);
+          } else {
+            cellHtml = renderTextWithQueryHighlight(cell.valB || cell.valA, query);
+          }
+        } else if (modeSide === 'left') {
+          if (col.status === 'right-only') {
+            tdClass = 'cell-missing-row';
+          } else if (cell.status === 'modified') {
+            tdClass = 'cell-modified';
+            cellHtml = renderTokensHtml(cell.tokens, 'left', query);
+          } else if (cell.status === 'removed') {
+            tdClass = 'cell-removed';
+            cellHtml = renderTokensHtml(cell.tokens, 'left', query);
+          } else {
+            cellHtml = renderTextWithQueryHighlight(cell.valA, query);
+          }
+        } else {
+          if (col.status === 'left-only') {
+            tdClass = 'cell-missing-row';
+          } else if (cell.status === 'modified') {
+            tdClass = 'cell-modified';
+            cellHtml = renderTokensHtml(cell.tokens, 'right', query);
+          } else if (cell.status === 'added') {
+            tdClass = 'cell-added';
+            cellHtml = renderTokensHtml(cell.tokens, 'right', query);
+          } else {
+            cellHtml = renderTextWithQueryHighlight(cell.valB, query);
+          }
+        }
+
+        tbody += `<td class="${tdClass}"><div class="cell-body">${cellHtml}</div></td>`;
+      }
+      tbody += '</tr>';
+    }
+
+    if (renderedCount === 0) {
+      const msg = state.onlyDiff
+        ? '当前工作表没有差异行（可取消勾选“只看差异”查看完整表格）'
+        : '未找到匹配搜索条件的行';
+      tbody += `<tr><td colspan="${visibleCols.length + 1}" style="text-align:center;padding:36px;color:var(--text-muted);">${escapeHtml(msg)}</td></tr>`;
+    }
+
+    tbody += '</tbody>';
+    const paneAttr = modeSide === 'left' || modeSide === 'right' ? `data-pane="${modeSide}"` : '';
+    return `<table class="diff-grid" ${paneAttr}>${colgroup}${thead}${tbody}</table>`;
+  }
+
+  function renderTableView(tableDiff) {
+    const allCols = tableDiff.columns;
+    const keyIdx = parseKeyColOption();
+    const anchorColIdx = typeof keyIdx === 'number' ? keyIdx : 0;
+
+    let visibleCols = allCols;
+    let hiddenColCount = 0;
+    if (state.hideSameCols) {
+      visibleCols = allCols.filter((c, idx) => c.hasDiff || idx === anchorColIdx);
+      hiddenColCount = allCols.length - visibleCols.length;
+    }
+
+    const widthsMap = computeColumnWidths(tableDiff, visibleCols);
+    const note = hiddenColCount > 0 ? `已隐藏 ${hiddenColCount} 个无差异列` : '';
+    renderStatsPills(tableDiff.stats, note);
+    renderOutline(null);
+
+    if (state.layout === 'unified') {
+      el.diffRenderRoot.innerHTML = `<div class="table-unified-scroll" id="unifiedScrollContainer">
+        ${buildTableHtml(tableDiff, visibleCols, widthsMap, 'unified', state.searchQuery)}
+      </div>`;
+      bindColumnResizers(el.diffRenderRoot, tableDiff, visibleCols);
+    } else {
+      el.diffRenderRoot.innerHTML = `<div class="table-split-container">
+        <div class="table-split-pane left-pane" id="splitLeftPane">
+          ${buildTableHtml(tableDiff, visibleCols, widthsMap, 'left', state.searchQuery)}
+        </div>
+        <div class="table-split-pane right-pane" id="splitRightPane">
+          ${buildTableHtml(tableDiff, visibleCols, widthsMap, 'right', state.searchQuery)}
+        </div>
+      </div>`;
+
+      const leftPane = document.getElementById('splitLeftPane');
+      const rightPane = document.getElementById('splitRightPane');
+      let syncingFrom = null;
+      let syncResetTimer = 0;
+
+      function syncScroll(src, dst, sideName) {
+        if (syncingFrom && syncingFrom !== sideName) return;
+        syncingFrom = sideName;
+        dst.scrollTop = src.scrollTop;
+        dst.scrollLeft = src.scrollLeft;
+        clearTimeout(syncResetTimer);
+        syncResetTimer = setTimeout(() => {
+          syncingFrom = null;
+        }, 40);
+      }
+
+      leftPane.addEventListener('scroll', () => syncScroll(leftPane, rightPane, 'left'), { passive: true });
+      rightPane.addEventListener('scroll', () => syncScroll(rightPane, leftPane, 'right'), { passive: true });
+
+      bindColumnResizers(el.diffRenderRoot, tableDiff, visibleCols);
+      syncSplitTableRowHeights();
+    }
+  }
+
+  /**
+   * Render Word (.docx) or Markdown structured blocks view (including embedded tables!).
+   */
+  function renderDocumentView(docDiff) {
+    renderStatsPills(docDiff.stats);
+    renderOutline(docDiff.outline);
+
+    const q = state.searchQuery;
+    const qLower = q ? q.toLowerCase() : '';
+
+    function renderEmbeddedTableUnified(tblDiff) {
+      const widths = computeColumnWidths(tblDiff, tblDiff.columns);
+      return `<div class="embedded-table-wrap">${buildTableHtml(tblDiff, tblDiff.columns, widths, 'unified', q)}</div>`;
+    }
+
+    function renderEmbeddedTableSide(tblDiff, side) {
+      const widths = computeColumnWidths(tblDiff, tblDiff.columns);
+      return `<div class="embedded-table-wrap">${buildTableHtml(tblDiff, tblDiff.columns, widths, side, q)}</div>`;
+    }
+
+    function blockTypeClass(item) {
+      if (item.blockType === 'heading') return `doc-heading-${Math.min(6, Math.max(1, item.level || 1))}`;
+      if (item.blockType === 'list') return 'doc-list-item';
+      if (item.blockType === 'code') return 'doc-code-block';
+      return '';
+    }
+
+    let html = '<div class="doc-scroll"><div class="doc-container">';
+    let count = 0;
+
+    for (const item of docDiff.items) {
+      if (state.onlyDiff && item.status === 'equal') continue;
+      if (qLower) {
+        if (item.blockType === 'table') {
+          const hitTbl = item.tableDiff.rows.some((r) => rowMatchesQuery(r.cells, qLower));
+          if (!hitTbl) continue;
+        } else {
+          const hitTxt =
+            (item.textA && item.textA.toLowerCase().includes(qLower)) ||
+            (item.textB && item.textB.toLowerCase().includes(qLower));
+          if (!hitTxt) continue;
+        }
+      }
+      count++;
+
+      const isDiff = item.status !== 'equal';
+      const diffAttr = isDiff ? `data-diff-anchor="${item.index}"` : '';
+
+      if (state.layout === 'unified') {
+        html += `<div class="doc-block-card status-${item.status}" data-item-index="${item.index}" ${diffAttr}>`;
+        if (item.blockType === 'table') {
+          html += `<div class="block-meta-tag"><span>内嵌表格</span><span>修改单元格: ${item.tableDiff.stats.modifiedCells}</span></div>`;
+          html += renderEmbeddedTableUnified(item.tableDiff);
+        } else {
+          const cls = blockTypeClass(item);
+          const bodyHtml =
+            item.status === 'equal'
+              ? renderTextWithQueryHighlight(item.textB || item.textA, q)
+              : renderTokensHtml(item.tokens, 'unified', q);
+          html += `<div class="doc-block-text ${cls}">${bodyHtml}</div>`;
+        }
+        html += '</div>';
+      } else {
+        // Side-by-side paired CSS Grid row -> naturally equal height on left and right!
+        html += `<div class="doc-row-split" data-item-index="${item.index}" ${diffAttr}>`;
+        if (item.blockType === 'table') {
+          const leftCardCls = item.status === 'added' ? 'status-placeholder' : `status-${item.status}`;
+          const rightCardCls = item.status === 'removed' ? 'status-placeholder' : `status-${item.status}`;
+          html += `<div class="doc-block-card ${leftCardCls}">${
+            item.status === 'added' ? '<span style="color:var(--text-muted)">（旧版无此表格）</span>' : renderEmbeddedTableSide(item.tableDiff, 'left')
+          }</div>`;
+          html += `<div class="doc-block-card ${rightCardCls}">${
+            item.status === 'removed' ? '<span style="color:var(--text-muted)">（新版已删除此表格）</span>' : renderEmbeddedTableSide(item.tableDiff, 'right')
+          }</div>`;
+        } else {
+          const cls = blockTypeClass(item);
+          if (item.status === 'added') {
+            html += `<div class="doc-block-card status-placeholder"></div>`;
+            html += `<div class="doc-block-card status-added"><div class="doc-block-text ${cls}">${renderTokensHtml(item.tokens, 'right', q)}</div></div>`;
+          } else if (item.status === 'removed') {
+            html += `<div class="doc-block-card status-removed"><div class="doc-block-text ${cls}">${renderTokensHtml(item.tokens, 'left', q)}</div></div>`;
+            html += `<div class="doc-block-card status-placeholder"></div>`;
+          } else if (item.status === 'modified') {
+            html += `<div class="doc-block-card status-modified"><div class="doc-block-text ${cls}">${renderTokensHtml(item.tokens, 'left', q)}</div></div>`;
+            html += `<div class="doc-block-card status-modified"><div class="doc-block-text ${cls}">${renderTokensHtml(item.tokens, 'right', q)}</div></div>`;
+          } else {
+            const plain = renderTextWithQueryHighlight(item.textB || item.textA, q);
+            html += `<div class="doc-block-card"><div class="doc-block-text ${cls}">${plain}</div></div>`;
+            html += `<div class="doc-block-card"><div class="doc-block-text ${cls}">${plain}</div></div>`;
+          }
+        }
+        html += '</div>';
+      }
+    }
+
+    if (count === 0) {
+      html += `<div style="text-align:center;padding:48px;color:var(--text-muted);">没有符合当前过滤条件的内容</div>`;
+    }
+    html += '</div></div>';
+    el.diffRenderRoot.innerHTML = html;
+  }
+
+  /**
+   * Render Line-by-line Text / Markdown Source / Code / JSON diff view.
+   */
+  function renderTextLineView(textDiff) {
+    renderStatsPills(textDiff.stats);
+    renderOutline(textDiff.outline);
+
+    const rows = textDiff.rows;
+    const q = state.searchQuery;
+    const qLower = q ? q.toLowerCase() : '';
+    const CONTEXT = 3;
+
+    // Determine visible flags when onlyDiff is active (keep 3 lines context around diffs)
+    const keep = new Uint8Array(rows.length);
+    if (!state.onlyDiff && !qLower) {
+      keep.fill(1);
+    } else {
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        const matchDiff = !state.onlyDiff || r.status !== 'equal';
+        const matchSearch =
+          !qLower ||
+          (r.textA && r.textA.toLowerCase().includes(qLower)) ||
+          (r.textB && r.textB.toLowerCase().includes(qLower));
+        if (matchDiff && matchSearch && (state.onlyDiff ? r.status !== 'equal' : true)) {
+          const from = qLower ? i : Math.max(0, i - CONTEXT);
+          const to = qLower ? i : Math.min(rows.length - 1, i + CONTEXT);
+          for (let k = from; k <= to; k++) keep[k] = 1;
+        }
+      }
+    }
+
+    const colSpan = state.layout === 'split' ? 4 : 3;
+    let html = '<div class="text-diff-scroll"><table class="code-diff-table"><tbody>';
+    let idx = 0;
+    let rendered = 0;
+
+    while (idx < rows.length) {
+      if (!keep[idx] && !state.expandedHunks.has(idx)) {
+        const hunkStart = idx;
+        while (idx < rows.length && !keep[idx]) idx++;
+        const skipped = idx - hunkStart;
+        if (!qLower) {
+          html += `<tr class="collapsed-banner" data-expand-hunk="${hunkStart}"><td colspan="${colSpan}">↕ 展开中间省略的 ${skipped} 行相同内容</td></tr>`;
+        }
+        continue;
+      }
+
+      // If this hunk was manually expanded, mark contiguous skipped lines visible
+      if (!keep[idx] && state.expandedHunks.has(idx)) {
+        while (idx < rows.length && !keep[idx]) {
+          html += renderSingleTextRow(rows[idx], q);
+          rendered++;
+          idx++;
+        }
+        continue;
+      }
+
+      html += renderSingleTextRow(rows[idx], q);
+      rendered++;
+      idx++;
+    }
+
+    if (rendered === 0) {
+      html += `<tr><td colspan="${colSpan}" style="text-align:center;padding:42px;color:var(--text-muted);font-family:var(--font-sans);">两个文件内容完全一致，或无匹配搜索项</td></tr>`;
+    }
+
+    html += '</tbody></table></div>';
+    el.diffRenderRoot.innerHTML = html;
+
+    el.diffRenderRoot.querySelectorAll('tr[data-expand-hunk]').forEach((banner) => {
+      banner.addEventListener('click', () => {
+        const h = parseInt(banner.getAttribute('data-expand-hunk'), 10);
+        state.expandedHunks.add(h);
+        renderTextLineView(textDiff);
+        collectDiffAnchors(false);
+      });
+    });
+  }
+
+  function renderSingleTextRow(r, q) {
+    const isDiff = r.status !== 'equal';
+    const diffAttr = isDiff ? `data-diff-anchor="${r.index}"` : '';
+    const trCls = `line-${r.status}`;
+
+    if (state.layout === 'unified') {
+      const la = r.lineA != null ? r.lineA : '';
+      const lb = r.lineB != null ? r.lineB : '';
+      const body =
+        r.status === 'equal'
+          ? renderTextWithQueryHighlight(r.textB, q)
+          : renderTokensHtml(r.tokens, 'unified', q);
+      return `<tr class="${trCls}" data-item-index="${r.index}" ${diffAttr}>
+        <td class="ln">${la}</td>
+        <td class="ln">${lb}</td>
+        <td class="code-cell code-unified">${body}</td>
+      </tr>`;
+    }
+
+    // Side-by-side 4-column table row (auto-synced row height with word wrap!)
+    const la = r.lineA != null ? r.lineA : '';
+    const lb = r.lineB != null ? r.lineB : '';
+    let leftBody = '';
+    let rightBody = '';
+    let leftCls = 'code-cell code-left';
+    let rightCls = 'code-cell code-right';
+
+    if (r.status === 'equal') {
+      leftBody = renderTextWithQueryHighlight(r.textA, q);
+      rightBody = renderTextWithQueryHighlight(r.textB, q);
+    } else if (r.status === 'removed') {
+      leftBody = renderTokensHtml(r.tokens, 'left', q);
+      rightCls += ' code-empty';
+    } else if (r.status === 'added') {
+      leftCls += ' code-empty';
+      rightBody = renderTokensHtml(r.tokens, 'right', q);
+    } else {
+      leftBody = renderTokensHtml(r.tokens, 'left', q);
+      rightBody = renderTokensHtml(r.tokens, 'right', q);
+    }
+
+    return `<tr class="${trCls}" data-item-index="${r.index}" ${diffAttr}>
+      <td class="ln">${la}</td>
+      <td class="${leftCls}">${leftBody}</td>
+      <td class="ln ln-sep">${lb}</td>
+      <td class="${rightCls}">${rightBody}</td>
+    </tr>`;
+  }
+
+  function renderSheetTabsBar() {
+    if (state.pairedSheets.length <= 1) {
+      el.sheetsBar.classList.add('hidden');
+      el.sheetsBar.innerHTML = '';
+      return;
+    }
+    el.sheetsBar.classList.remove('hidden');
+    el.sheetsBar.innerHTML = state.pairedSheets
+      .map((sh, idx) => {
+        const diffCnt = sh.diffCache ? sh.diffCache.stats.totalDiffRows : 0;
+        const badgeCls = diffCnt > 0 ? 'sheet-badge has-diff' : 'sheet-badge';
+        const badgeTxt = diffCnt > 0 ? diffCnt : '✓';
+        const activeCls = idx === state.activeSheetIndex ? 'active' : '';
+        return `<button type="button" class="sheet-tab ${activeCls}" data-sheet-idx="${idx}">
+          <span>${escapeHtml(sh.name)}</span>
+          <span class="${badgeCls}">${badgeTxt}</span>
+        </button>`;
+      })
+      .join('');
+
+    el.sheetsBar.querySelectorAll('.sheet-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.getAttribute('data-sheet-idx'), 10);
+        if (idx !== state.activeSheetIndex) {
+          state.activeSheetIndex = idx;
+          state.customColWidths.clear();
+          state.keyColValue = 'auto';
+          recomputeAndRender(false);
+        }
+      });
+    });
+  }
+
+  /**
+   * Collect unique diff anchor positions for Prev/Next Diff navigation.
+   */
+  function collectDiffAnchors(resetCursor) {
+    // In split table mode both left and right panes have data-diff-anchor, deduplicate by anchor id
+    const seen = new Set();
+    const list = [];
+    el.diffRenderRoot.querySelectorAll('[data-diff-anchor]').forEach((node) => {
+      const id = node.getAttribute('data-diff-anchor');
+      if (!seen.has(id)) {
+        seen.add(id);
+        list.push({ id, node });
+      }
+    });
+    state.diffAnchors = list;
+    if (resetCursor) {
+      state.activeDiffIdx = list.length > 0 ? 0 : -1;
+    } else if (state.activeDiffIdx >= list.length) {
+      state.activeDiffIdx = list.length - 1;
+    }
+    updateDiffNavUI();
+  }
+
+  function updateDiffNavUI() {
+    const total = state.diffAnchors.length;
+    el.prevDiffBtn.disabled = total === 0;
+    el.nextDiffBtn.disabled = total === 0;
+    el.diffCursorLabel.textContent =
+      total > 0 && state.activeDiffIdx >= 0 ? `${state.activeDiffIdx + 1}/${total}` : '0/0';
+  }
+
+  function jumpToDiff(delta) {
+    const total = state.diffAnchors.length;
+    if (total === 0) return;
+    if (state.activeDiffIdx < 0) state.activeDiffIdx = 0;
+    else state.activeDiffIdx = (state.activeDiffIdx + delta + total) % total;
+
+    el.diffRenderRoot.querySelectorAll('.diff-target-active').forEach((n) => {
+      n.classList.remove('diff-target-active');
+    });
+
+    const targetId = state.diffAnchors[state.activeDiffIdx].id;
+    const matches = el.diffRenderRoot.querySelectorAll(`[data-diff-anchor="${targetId}"]`);
+    matches.forEach((n) => n.classList.add('diff-target-active'));
+    if (matches[0]) {
+      matches[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    updateDiffNavUI();
+  }
+
+  /**
+   * Main orchestrator: compute diffs and render active view.
+   */
+  function recomputeAndRender(recomputeAllSheets) {
+    if (!state.leftDoc || !state.rightDoc) return;
+
+    el.welcomeState.classList.add('hidden');
+    el.diffRenderRoot.classList.remove('hidden');
+    el.exportHtmlBtn.disabled = false;
+
+    const mode = resolveComparisonMode();
+    const diffOpts = {
+      hasHeader: state.hasHeader,
+      alignColsByName: true,
+      keyColIndex: parseKeyColOption(),
+      ignoreWhitespace: state.ignoreWhitespace,
+      ignoreCase: false,
+    };
+
+    if (mode === 'table') {
+      if (recomputeAllSheets || state.pairedSheets.length === 0) {
+        state.pairedSheets = buildPairedSheets(state.leftDoc, state.rightDoc);
+        state.pairedSheets.forEach((sh) => {
+          sh.diffCache = diffTables(sh.rowsA, sh.rowsB, diffOpts);
+        });
+      } else {
+        const activeSh = state.pairedSheets[state.activeSheetIndex];
+        if (activeSh) {
+          activeSh.diffCache = diffTables(activeSh.rowsA, activeSh.rowsB, diffOpts);
+        }
+      }
+
+      updateToolbarVisibility('table');
+      renderSheetTabsBar();
+
+      const activeSheet = state.pairedSheets[state.activeSheetIndex] || state.pairedSheets[0];
+      if (activeSheet && activeSheet.diffCache) {
+        populateKeyColSelect(activeSheet.diffCache.columns);
+        state.currentResult = activeSheet.diffCache;
+        renderTableView(activeSheet.diffCache);
+      }
+    } else if (mode === 'document') {
+      updateToolbarVisibility('document');
+      const blocksA = state.leftDoc.blocks || parseMarkdownBlocks(extractPlainTextForDoc(state.leftDoc));
+      const blocksB = state.rightDoc.blocks || parseMarkdownBlocks(extractPlainTextForDoc(state.rightDoc));
+      const docDiff = diffDocuments(blocksA, blocksB, diffOpts);
+      state.currentResult = docDiff;
+      renderDocumentView(docDiff);
+    } else {
+      updateToolbarVisibility('text');
+      const textA = extractPlainTextForDoc(state.leftDoc);
+      const textB = extractPlainTextForDoc(state.rightDoc);
+      const textDiff = diffTextLines(textA, textB, diffOpts);
+      state.currentResult = textDiff;
+      renderTextLineView(textDiff);
+    }
+
+    collectDiffAnchors(true);
+  }
+
+  /**
+   * Export current comparison view into a standalone single-file HTML report.
+   */
+  async function exportStandaloneHtml() {
+    if (!state.leftDoc || !state.rightDoc) return;
+    let cssText = '';
+    try {
+      const sheet = Array.from(document.styleSheets).find((s) => s.href && s.href.includes('styles.css'));
+      if (sheet && sheet.cssRules) {
+        cssText = Array.from(sheet.cssRules)
+          .map((r) => r.cssText)
+          .join('\n');
+      }
+    } catch (_) {
+      // Fallback fetch when running over http://
+      try {
+        const resp = await fetch('css/styles.css');
+        cssText = await resp.text();
+      } catch (__) {}
+    }
+
+    const themeAttr = document.documentElement.getAttribute('data-theme') || 'light';
+    const wrapClass = state.wordWrap ? 'wrap-enabled' : 'wrap-disabled';
+    const title = `对比报告: ${state.leftDoc.fileName} ↔ ${state.rightDoc.fileName}`;
+
+    const reportHtml = `<!DOCTYPE html>
+<html lang="zh-CN" data-theme="${themeAttr}">
+<head>
+<meta charset="UTF-8" />
+<title>${escapeHtml(title)}</title>
+<style>
+${cssText}
+html, body { overflow: auto !important; height: auto !important; }
+.report-header { padding: 14px 20px; background: var(--bg-panel); border-bottom: 1px solid var(--border); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; }
+.table-unified-scroll, .table-split-pane, .doc-scroll, .text-diff-scroll { overflow: visible !important; }
+.table-split-container { overflow-x: auto !important; }
+.col-resizer { display: none; }
+</style>
+</head>
+<body class="${wrapClass}">
+  <div class="report-header">
+    <div>
+      <strong>${escapeHtml(state.leftDoc.fileName)}</strong>
+      <span style="margin:0 8px;color:var(--text-muted);">⇄</span>
+      <strong>${escapeHtml(state.rightDoc.fileName)}</strong>
+    </div>
+    <div class="stats-bar">${el.statsBar.innerHTML}</div>
+  </div>
+  <div>${el.diffRenderRoot.innerHTML}</div>
+</body>
+</html>`;
+
+    const defaultFileName = `对比报告_${state.leftDoc.fileName}_vs_${state.rightDoc.fileName}.html`;
+    if (hasNativeBridge()) {
+      postNativeMessage({
+        action: 'saveReport',
+        fileName: defaultFileName,
+        content: reportHtml,
+      });
+      return;
+    }
+
+    const blob = new Blob([reportHtml], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = defaultFileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+
+  /**
+   * Parse pasted clipboard text into an appropriate Doc model.
+   */
+  function buildDocFromPastedText(rawText, labelName, fmtChoice) {
+    const text = (rawText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    let fmt = fmtChoice;
+    if (fmt === 'auto') {
+      const trimmed = text.trim();
+      if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+        try {
+          JSON.parse(trimmed);
+          fmt = 'json';
+        } catch (_) {}
+      }
+      if (fmt === 'auto') {
+        const firstLines = text.split('\n').slice(0, 6).filter(Boolean);
+        if (firstLines.length >= 1 && firstLines.every((l) => l.includes('\t'))) {
+          fmt = 'tsv';
+        } else if (/^(#{1,6}\s+|\|.*\|)/m.test(text)) {
+          fmt = 'markdown';
+        } else {
+          fmt = 'text';
+        }
+      }
+    }
+
+    if (fmt === 'tsv') return parseDelimitedText(text, `${labelName}.tsv`, '\t');
+    if (fmt === 'csv') return parseDelimitedText(text, `${labelName}.csv`, ',');
+    if (fmt === 'markdown') {
+      return {
+        kind: 'markdown',
+        formatLabel: '粘贴 Markdown',
+        fileName: `${labelName}.md`,
+        text,
+        blocks: parseMarkdownBlocks(text),
+      };
+    }
+    if (fmt === 'json') {
+      let pretty = null;
+      try {
+        pretty = JSON.stringify(JSON.parse(text), null, 2);
+      } catch (_) {}
+      return {
+        kind: 'text',
+        formatLabel: '粘贴 JSON',
+        fileName: `${labelName}.json`,
+        ext: 'json',
+        text,
+        prettyJson: pretty,
+      };
+    }
+    return {
+      kind: 'text',
+      formatLabel: '粘贴文本',
+      fileName: `${labelName}.txt`,
+      ext: 'txt',
+      text,
+    };
+  }
+
+  function hasNativeBridge() {
+    return Boolean(
+      window.webkit &&
+        window.webkit.messageHandlers &&
+        window.webkit.messageHandlers.nativeBridge
+    );
+  }
+
+  function postNativeMessage(msg) {
+    if (hasNativeBridge()) {
+      window.webkit.messageHandlers.nativeBridge.postMessage(msg);
+    }
+  }
+
+  function base64ToArrayBuffer(b64) {
+    const bin = atob(b64);
+    const len = bin.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes.buffer;
+  }
+
+  // =========================================================
+  // Event Listeners & Drag-and-Drop Wiring
+  // =========================================================
+  function setupEvents() {
+    el.leftSlot.addEventListener('click', () => {
+      if (hasNativeBridge()) postNativeMessage({ action: 'pickFile', side: 'left' });
+      else el.leftFileInput.click();
+    });
+    el.rightSlot.addEventListener('click', () => {
+      if (hasNativeBridge()) postNativeMessage({ action: 'pickFile', side: 'right' });
+      else el.rightFileInput.click();
+    });
+    el.pickBothBtn.addEventListener('click', () => {
+      if (hasNativeBridge()) postNativeMessage({ action: 'pickBothFiles' });
+      else el.multiFileInput.click();
+    });
+
+    el.leftFileInput.addEventListener('change', (e) => {
+      if (e.target.files[0]) loadSingleFile('left', e.target.files[0]);
+      e.target.value = '';
+    });
+    el.rightFileInput.addEventListener('change', (e) => {
+      if (e.target.files[0]) loadSingleFile('right', e.target.files[0]);
+      e.target.value = '';
+    });
+    el.multiFileInput.addEventListener('change', (e) => {
+      const files = Array.from(e.target.files || []);
+      if (files.length >= 2) {
+        loadTwoFiles(files[0], files[1]);
+      } else if (files.length === 1) {
+        loadSingleFile(!state.leftDoc ? 'left' : 'right', files[0]);
+      }
+      e.target.value = '';
+    });
+
+    // Drag and drop on individual slots and global window (supports dropping 2 files at once!)
+    function bindDropTarget(targetEl, specificSide) {
+      targetEl.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        targetEl.classList.add('drag-over');
+      });
+      targetEl.addEventListener('dragleave', (e) => {
+        e.preventDefault();
+        targetEl.classList.remove('drag-over');
+      });
+      targetEl.addEventListener('drop', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        targetEl.classList.remove('drag-over');
+        const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+        if (files.length === 0) return;
+        if (files.length >= 2) {
+          loadTwoFiles(files[0], files[1]);
+        } else if (specificSide) {
+          loadSingleFile(specificSide, files[0]);
+        } else {
+          loadSingleFile(!state.leftDoc ? 'left' : 'right', files[0]);
+        }
+      });
+    }
+
+    bindDropTarget(el.leftSlot, 'left');
+    bindDropTarget(el.rightSlot, 'right');
+    bindDropTarget(el.welcomeDropCard, null);
+    document.body.addEventListener('dragover', (e) => e.preventDefault());
+    document.body.addEventListener('drop', (e) => {
+      e.preventDefault();
+      const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+      if (files.length >= 2) loadTwoFiles(files[0], files[1]);
+      else if (files.length === 1) loadSingleFile(!state.leftDoc ? 'left' : 'right', files[0]);
+    });
+
+    // Swap Left & Right
+    el.swapBtn.addEventListener('click', () => {
+      if (!state.leftDoc && !state.rightDoc) return;
+      const tmp = state.leftDoc;
+      state.leftDoc = state.rightDoc;
+      state.rightDoc = tmp;
+      updateSlotUI('left', state.leftDoc);
+      updateSlotUI('right', state.rightDoc);
+      if (state.leftDoc && state.rightDoc) recomputeAndRender(true);
+    });
+
+    // Layout Segmented (Split vs Unified)
+    el.layoutSegmented.querySelectorAll('button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.getAttribute('data-layout');
+        if (next === state.layout) return;
+        state.layout = next;
+        el.layoutSegmented.querySelectorAll('button').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.customColWidths.clear();
+        recomputeAndRender(false);
+      });
+    });
+
+    // Doc View Segmented (Structured vs Source)
+    el.docViewSegmented.querySelectorAll('button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.getAttribute('data-docview');
+        if (next === state.docView) return;
+        state.docView = next;
+        el.docViewSegmented.querySelectorAll('button').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        recomputeAndRender(false);
+      });
+    });
+
+    // Checkbox Toggles
+    function bindChipToggle(checkbox, chip, prop, requiresFullRecompute) {
+      checkbox.addEventListener('change', () => {
+        state[prop] = checkbox.checked;
+        chip.classList.toggle('checked', checkbox.checked);
+        if (prop === 'wordWrap') {
+          el.appShell.classList.toggle('wrap-enabled', state.wordWrap);
+          el.appShell.classList.toggle('wrap-disabled', !state.wordWrap);
+          if (resolveComparisonMode() === 'table' && state.layout === 'split') {
+            syncSplitTableRowHeights();
+          }
+          return;
+        }
+        recomputeAndRender(Boolean(requiresFullRecompute));
+      });
+    }
+
+    bindChipToggle(el.wrapToggle, el.wrapChip, 'wordWrap', false);
+    bindChipToggle(el.onlyDiffToggle, el.onlyDiffChip, 'onlyDiff', false);
+    bindChipToggle(el.hideSameColsToggle, el.hideSameColsChip, 'hideSameCols', false);
+    bindChipToggle(el.ignoreWsToggle, el.ignoreWsChip, 'ignoreWhitespace', true);
+    bindChipToggle(el.prettyJsonToggle, el.prettyJsonChip, 'prettyJson', false);
+    bindChipToggle(el.headerRowToggle, el.headerRowChip, 'hasHeader', true);
+
+    el.keyColSelect.addEventListener('change', () => {
+      state.keyColValue = el.keyColSelect.value;
+      recomputeAndRender(false);
+    });
+
+    el.colWidthPreset.addEventListener('change', () => {
+      state.colWidthPreset = el.colWidthPreset.value;
+      state.customColWidths.clear();
+      recomputeAndRender(false);
+    });
+
+    el.outlineToggleBtn.addEventListener('click', () => {
+      state.outlineVisible = !state.outlineVisible;
+      el.outlineSidebar.classList.toggle('hidden', !state.outlineVisible);
+      if (resolveComparisonMode() === 'table' && state.layout === 'split') {
+        syncSplitTableRowHeights();
+      }
+    });
+
+    let searchTimer = 0;
+    el.searchInput.addEventListener('input', () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        state.searchQuery = el.searchInput.value.trim();
+        recomputeAndRender(false);
+      }, 160);
+    });
+
+    el.prevDiffBtn.addEventListener('click', () => jumpToDiff(-1));
+    el.nextDiffBtn.addEventListener('click', () => jumpToDiff(1));
+
+    // Keyboard shortcuts: [ and ] for prev/next diff
+    window.addEventListener('keydown', (e) => {
+      const tag = (e.target && e.target.tagName) || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === '[') {
+        e.preventDefault();
+        jumpToDiff(-1);
+      } else if (e.key === ']') {
+        e.preventDefault();
+        jumpToDiff(1);
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      if (resolveComparisonMode() === 'table' && state.layout === 'split') {
+        syncSplitTableRowHeights();
+      }
+    });
+
+    // Theme Switcher
+    el.themeToggleBtn.addEventListener('click', () => {
+      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+      document.documentElement.setAttribute('data-theme', isDark ? 'light' : 'dark');
+      el.themeToggleBtn.textContent = isDark ? '☾' : '☀';
+    });
+
+    // Export HTML Report
+    el.exportHtmlBtn.addEventListener('click', exportStandaloneHtml);
+
+    // Paste Modal
+    function openPasteModal() {
+      el.pasteModal.classList.remove('hidden');
+      el.pasteLeftArea.focus();
+    }
+    function closePasteModal() {
+      el.pasteModal.classList.add('hidden');
+    }
+    el.pasteModalBtn.addEventListener('click', openPasteModal);
+    el.welcomePasteBtn.addEventListener('click', openPasteModal);
+    el.closePasteModalBtn.addEventListener('click', closePasteModal);
+    el.cancelPasteBtn.addEventListener('click', closePasteModal);
+    el.confirmPasteBtn.addEventListener('click', () => {
+      const fmt = el.pasteFormatSelect.value;
+      state.leftDoc = buildDocFromPastedText(el.pasteLeftArea.value, '旧稿片段', fmt);
+      state.rightDoc = buildDocFromPastedText(el.pasteRightArea.value, '新稿片段', fmt);
+      updateSlotUI('left', state.leftDoc);
+      updateSlotUI('right', state.rightDoc);
+      state.activeSheetIndex = 0;
+      state.customColWidths.clear();
+      closePasteModal();
+      recomputeAndRender(true);
+    });
+  }
+
+  /**
+   * Optional CLI helper integration: when launched via `./docdiff fileA fileB`,
+   * fetch pre-staged files from local loopback server `/api/init`.
+   */
+  async function checkLocalCliBootstrap() {
+    if (!/^https?:$/i.test(window.location.protocol)) return;
+    try {
+      const resp = await fetch('/api/init', { cache: 'no-store' });
+      if (!resp.ok) return;
+      const payload = await resp.json();
+      if (!payload || !payload.hasInit) return;
+
+      async function hydrateSide(item) {
+        if (!item) return null;
+        if (item.preParsedDoc) return item.preParsedDoc;
+        if (item.base64) {
+          const bin = atob(item.base64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          return await parseFileInput({ name: item.fileName, buffer: bytes.buffer });
+        }
+        return null;
+      }
+
+      const [docA, docB] = await Promise.all([hydrateSide(payload.left), hydrateSide(payload.right)]);
+      if (docA) {
+        state.leftDoc = docA;
+        updateSlotUI('left', docA);
+      }
+      if (docB) {
+        state.rightDoc = docB;
+        updateSlotUI('right', docB);
+      }
+      if (state.leftDoc && state.rightDoc) {
+        recomputeAndRender(true);
+      }
+    } catch (_) {
+      // Static server without /api/init — ignore silently
+    }
+  }
+
+  // =========================================================
+  // macOS Native Desktop App Bridge (window.NativeHost)
+  // =========================================================
+  global.NativeHost = {
+    async loadNativeItem(side, item) {
+      if (!item) return;
+      try {
+        const doc = item.preParsedDoc
+          ? item.preParsedDoc
+          : await parseFileInput({ name: item.fileName, buffer: base64ToArrayBuffer(item.base64) });
+        if (side === 'left') state.leftDoc = doc;
+        else state.rightDoc = doc;
+        updateSlotUI(side, doc);
+        state.activeSheetIndex = 0;
+        state.customColWidths.clear();
+        state.keyColValue = 'auto';
+        state.expandedHunks.clear();
+        if (state.leftDoc && state.rightDoc) {
+          recomputeAndRender(true);
+        }
+      } catch (err) {
+        alert(`解析文件 "${item.fileName}" 失败：\n${err.message || err}`);
+      }
+    },
+
+    async loadNativePair(itemA, itemB) {
+      try {
+        const [docA, docB] = await Promise.all([
+          itemA.preParsedDoc
+            ? Promise.resolve(itemA.preParsedDoc)
+            : parseFileInput({ name: itemA.fileName, buffer: base64ToArrayBuffer(itemA.base64) }),
+          itemB.preParsedDoc
+            ? Promise.resolve(itemB.preParsedDoc)
+            : parseFileInput({ name: itemB.fileName, buffer: base64ToArrayBuffer(itemB.base64) }),
+        ]);
+        state.leftDoc = docA;
+        state.rightDoc = docB;
+        updateSlotUI('left', docA);
+        updateSlotUI('right', docB);
+        state.activeSheetIndex = 0;
+        state.customColWidths.clear();
+        state.keyColValue = 'auto';
+        state.expandedHunks.clear();
+        recomputeAndRender(true);
+      } catch (err) {
+        alert(`文件解析失败：\n${err.message || err}`);
+      }
+    },
+
+    async handleNativeDrop(clientX, clientY, items) {
+      document.querySelectorAll('.drag-over').forEach((n) => n.classList.remove('drag-over'));
+      if (!items || items.length === 0) return;
+      if (items.length >= 2) {
+        await this.loadNativePair(items[0], items[1]);
+        return;
+      }
+      // Single file dropped: detect target side from drop coordinates
+      let side = null;
+      const hit = document.elementFromPoint(clientX, clientY);
+      if (hit) {
+        if (hit.closest('#leftSlot') || hit.closest('#splitLeftPane')) side = 'left';
+        else if (hit.closest('#rightSlot') || hit.closest('#splitRightPane')) side = 'right';
+      }
+      if (!side) {
+        if (!state.leftDoc) side = 'left';
+        else if (!state.rightDoc) side = 'right';
+        else side = clientX < window.innerWidth / 2 ? 'left' : 'right';
+      }
+      await this.loadNativeItem(side, items[0]);
+    },
+
+    setDragHover(clientX, clientY, active) {
+      el.leftSlot.classList.remove('drag-over');
+      el.rightSlot.classList.remove('drag-over');
+      el.welcomeDropCard.classList.remove('drag-over');
+      if (!active) return;
+      const hit = document.elementFromPoint(clientX, clientY);
+      if (hit && hit.closest('#leftSlot')) el.leftSlot.classList.add('drag-over');
+      else if (hit && hit.closest('#rightSlot')) el.rightSlot.classList.add('drag-over');
+      else if (!el.welcomeState.classList.contains('hidden')) el.welcomeDropCard.classList.add('drag-over');
+      else if (clientX < window.innerWidth / 2) el.leftSlot.classList.add('drag-over');
+      else el.rightSlot.classList.add('drag-over');
+    },
+
+    menuCommand(cmd) {
+      switch (cmd) {
+        case 'swap':
+          el.swapBtn.click();
+          break;
+        case 'pasteModal':
+          el.pasteModalBtn.click();
+          break;
+        case 'exportReport':
+          if (!el.exportHtmlBtn.disabled) exportStandaloneHtml();
+          break;
+        case 'layoutSplit':
+          el.layoutSegmented.querySelector('[data-layout="split"]').click();
+          break;
+        case 'layoutUnified':
+          el.layoutSegmented.querySelector('[data-layout="unified"]').click();
+          break;
+        case 'toggleWrap':
+          el.wrapToggle.checked = !el.wrapToggle.checked;
+          el.wrapToggle.dispatchEvent(new Event('change'));
+          break;
+        case 'toggleOnlyDiff':
+          el.onlyDiffToggle.checked = !el.onlyDiffToggle.checked;
+          el.onlyDiffToggle.dispatchEvent(new Event('change'));
+          break;
+        case 'toggleHideSameCols':
+          if (!el.hideSameColsChip.classList.contains('hidden')) {
+            el.hideSameColsToggle.checked = !el.hideSameColsToggle.checked;
+            el.hideSameColsToggle.dispatchEvent(new Event('change'));
+          }
+          break;
+        case 'prevDiff':
+          jumpToDiff(-1);
+          break;
+        case 'nextDiff':
+          jumpToDiff(1);
+          break;
+        case 'focusSearch':
+          el.searchInput.focus();
+          el.searchInput.select();
+          break;
+        case 'toggleTheme':
+          el.themeToggleBtn.click();
+          break;
+      }
+    },
+  };
+
+  setupEvents();
+  checkLocalCliBootstrap();
+})(window);

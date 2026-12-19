@@ -1,0 +1,16 @@
+# Build & Release outputs
+dist/
+*.dmg
+*.zip
+SHA256SUMS.txt
+
+# macOS temporary icon intermediates
+macos/AppIcon.iconset/
+macos/icon_1024.png
+
+# System & IDE files
+.DS_Store
+__pycache__/
+*.pyc
+.vscode/
+.idea/

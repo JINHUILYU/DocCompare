@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""
+DocCompare CLI & Local Launcher
+Usage:
+  ./docdiff                      -> Opens standalone offline index.html directly in default browser
+  ./docdiff <fileA> <fileB>      -> Starts local loopback server & opens browser with fileA vs fileB preloaded
+"""
+import base64
+import json
+import mimetypes
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent
+
+
+def build_file_payload(path_str: str):
+    p = Path(path_str).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"找不到文件: {p}")
+
+    ext = p.suffix.lower()
+    # Optional fallback for legacy binary .xls via pandas if installed
+    if ext == ".xls":
+        try:
+            import pandas as pd  # type: ignore
+
+            xls = pd.ExcelFile(p)
+            sheets = []
+            for name in xls.sheet_names:
+                df = xls.parse(name, header=None, dtype=str).fillna("")
+                rows = df.values.tolist()
+                sheets.append({"name": str(name), "rows": rows})
+            return {
+                "fileName": p.name,
+                "preParsedDoc": {
+                    "kind": "table",
+                    "formatLabel": "Excel (.xls)",
+                    "fileName": p.name,
+                    "sheets": sheets,
+                },
+            }
+        except Exception:
+            pass
+
+    raw = p.read_bytes()
+    return {
+        "fileName": p.name,
+        "base64": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+def open_url(url: str):
+    if sys.platform == "darwin":
+        subprocess.run(["open", url], check=False)
+    elif sys.platform.startswith("linux"):
+        subprocess.run(["xdg-open", url], check=False)
+    elif os.name == "nt":
+        os.startfile(url)  # type: ignore[attr-defined]
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) == 0:
+        # Pure offline file:// launch — zero background daemon needed!
+        index_path = ROOT_DIR / "index.html"
+        open_url(index_path.as_uri())
+        print(f"已打开离线对比页面: {index_path}")
+        return
+
+    left_payload = build_file_payload(args[0]) if len(args) >= 1 else None
+    right_payload = build_file_payload(args[1]) if len(args) >= 2 else None
+    init_data = json.dumps(
+        {
+            "hasInit": True,
+            "left": left_payload,
+            "right": right_payload,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    last_activity = [time.time()]
+    init_fetched = [False]
+
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *h_args, **h_kwargs):
+            super().__init__(*h_args, directory=str(ROOT_DIR), **h_kwargs)
+
+        def log_message(self, fmt, *log_args):
+            pass
+
+        def do_GET(self):
+            last_activity[0] = time.time()
+            if self.path.startswith("/api/init"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(init_data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(init_data)
+                init_fetched[0] = True
+                return
+            return super().do_GET()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    url = f"http://127.0.0.1:{port}/index.html"
+
+    def auto_shutdown_watcher():
+        # Once the browser loads /api/init and all static JS/CSS, everything runs 100% client-side.
+        # Keep server alive briefly for page assets/reloads or shut down after idle timeout if --once is desired.
+        while True:
+            time.sleep(2)
+            if init_fetched[0] and (time.time() - last_activity[0] > 300):
+                server.shutdown()
+                break
+
+    threading.Thread(target=auto_shutdown_watcher, daemon=True).start()
+    print(f"DocCompare 本地对比服务已启动: {url}")
+    print("提示: 页面加载完成后所有操作均在浏览器本地执行，按 Ctrl+C 可随时退出命令行。")
+    open_url(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止服务。")
+
+
+if __name__ == "__main__":
+    main()

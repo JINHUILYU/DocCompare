@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DocCompare — 多格式智能文档与多行表格对比工具</title>
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <div class="app-shell wrap-enabled" id="appShell">
+    <!-- Top Header & File Slots -->
+    <header class="top-bar">
+      <div class="brand" title="纯本地离线文档与表格对比工具（数据不出本机）">
+        <span class="brand-icon">⇄</span>
+        <span>DocCompare</span>
+      </div>
+
+      <div class="file-slots-bar">
+        <div class="file-slot" id="leftSlot" title="点击选择左侧基准文件，或直接将文件拖入此处">
+          <span class="slot-tag left">基准 (左)</span>
+          <span class="slot-name placeholder" id="leftFileName">点击选择或拖入旧版文件...</span>
+          <span class="slot-meta" id="leftFileMeta"></span>
+          <input type="file" id="leftFileInput" class="hidden" accept=".xlsx,.xlsm,.csv,.tsv,.docx,.md,.markdown,.txt,.json,.xml,.yaml,.yml,.c,.h,.cpp,.py,.js,.ts,.java,.html,.css,.sql,.log" />
+        </div>
+
+        <button class="btn btn-icon" id="swapBtn" title="交换左右两侧文件">⇄</button>
+
+        <div class="file-slot" id="rightSlot" title="点击选择右侧对比文件，或直接将文件拖入此处">
+          <span class="slot-tag right">对比 (右)</span>
+          <span class="slot-name placeholder" id="rightFileName">点击选择或拖入新版文件...</span>
+          <span class="slot-meta" id="rightFileMeta"></span>
+          <input type="file" id="rightFileInput" class="hidden" accept=".xlsx,.xlsm,.csv,.tsv,.docx,.md,.markdown,.txt,.json,.xml,.yaml,.yml,.c,.h,.cpp,.py,.js,.ts,.java,.html,.css,.sql,.log" />
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <button class="btn" id="pasteModalBtn" title="直接粘贴两段文本、JSON、CSV 或 Markdown 进行对比">粘贴文本</button>
+        <button class="btn" id="exportHtmlBtn" disabled title="导出当前对比结果为单个离线 HTML 报告文件">导出报告</button>
+        <button class="btn btn-icon" id="themeToggleBtn" title="切换浅色 / 深色主题">☾</button>
+      </div>
+    </header>
+
+    <!-- Main Control Toolbar -->
+    <div class="toolbar" id="mainToolbar">
+      <!-- Layout Switcher: Side-by-Side vs Inline Unified -->
+      <div class="toolbar-group">
+        <div class="segmented" id="layoutSegmented">
+          <button type="button" data-layout="split" class="active" title="左右双窗格同步滚动对照">左右并排</button>
+          <button type="button" data-layout="unified" title="单表/单栏融合展示增删改（长表格阅读更宽敞）">内联融合</button>
+        </div>
+      </div>
+
+      <!-- Doc Mode Switcher (for Word / Markdown / JSON) -->
+      <div class="toolbar-group hidden" id="docViewGroup">
+        <div class="segmented" id="docViewSegmented">
+          <button type="button" data-docview="structured" class="active">结构预览</button>
+          <button type="button" data-docview="source">纯文本行</button>
+        </div>
+      </div>
+
+      <div class="toolbar-divider"></div>
+
+      <!-- Core Toggles -->
+      <div class="toolbar-group">
+        <label class="toggle-chip checked" id="wrapChip" title="所有表格单元格与长段落自动多行折行展开，绝不截断">
+          <input type="checkbox" id="wrapToggle" checked />
+          <span>自动换行</span>
+        </label>
+
+        <label class="toggle-chip" id="onlyDiffChip" title="隐藏完全未修改的行或段落">
+          <input type="checkbox" id="onlyDiffToggle" />
+          <span>只看差异</span>
+        </label>
+
+        <label class="toggle-chip hidden" id="hideSameColsChip" title="隐藏没有任何差异的表格列（自动保留首列/主键列定位）">
+          <input type="checkbox" id="hideSameColsToggle" />
+          <span>隐藏无差异列</span>
+        </label>
+
+        <label class="toggle-chip" id="ignoreWsChip" title="忽略首尾空格与连续空白差异">
+          <input type="checkbox" id="ignoreWsToggle" />
+          <span>忽略空白</span>
+        </label>
+
+        <label class="toggle-chip hidden" id="prettyJsonChip" title="将单行压缩 JSON 自动格式化缩进后再对比">
+          <input type="checkbox" id="prettyJsonToggle" checked />
+          <span>格式化 JSON</span>
+        </label>
+      </div>
+
+      <!-- Table Specific Controls -->
+      <div class="toolbar-group hidden" id="tableControlsGroup">
+        <div class="toolbar-divider"></div>
+        <select class="select-ctrl" id="keyColSelect" title="选择表格行对齐策略（智能相似度或指定主键列）">
+          <option value="auto">行对齐: 智能相似度</option>
+          <option value="positional">行对齐: 按行号逐行</option>
+        </select>
+
+        <select class="select-ctrl" id="colWidthPreset" title="快速调整表格列宽预设（也可直接拖拽表头列边框自由调宽）">
+          <option value="auto">列宽: 智能适配</option>
+          <option value="wide">列宽: 宽屏阅读</option>
+          <option value="compact">列宽: 紧凑</option>
+        </select>
+
+        <label class="toggle-chip checked" id="headerRowChip" title="将表格第 1 行作为表头列名并按列名对齐">
+          <input type="checkbox" id="headerRowToggle" checked />
+          <span>首行为表头</span>
+        </label>
+      </div>
+
+      <div class="toolbar-divider"></div>
+
+      <!-- Outline & Search & Diff Navigation -->
+      <div class="toolbar-group">
+        <button class="btn hidden" id="outlineToggleBtn" title="显示或隐藏章节大纲侧边栏">目录大纲</button>
+        <input type="search" class="search-ctrl" id="searchInput" placeholder="搜索过滤内容..." />
+        <button class="btn btn-icon" id="prevDiffBtn" disabled title="上一处差异 (快捷键 [ )">↑ 上一处</button>
+        <button class="btn btn-icon" id="nextDiffBtn" disabled title="下一处差异 (快捷键 ] )">↓ 下一处</button>
+        <span id="diffCursorLabel" style="font-size:12px;color:var(--text-muted);min-width:38px;"></span>
+      </div>
+
+      <!-- Diff Summary Statistics -->
+      <div class="stats-bar" id="statsBar"></div>
+    </div>
+
+    <!-- Multi-Sheet Tabs (Excel) -->
+    <div class="sheets-bar hidden" id="sheetsBar"></div>
+
+    <!-- Workspace -->
+    <main class="workspace">
+      <aside class="outline-sidebar hidden" id="outlineSidebar">
+        <div class="outline-header">
+          <span>章节大纲</span>
+          <span id="outlineCount" style="font-weight:400;color:var(--text-muted);"></span>
+        </div>
+        <div class="outline-list" id="outlineList"></div>
+      </aside>
+
+      <section class="diff-viewport" id="diffViewport">
+        <!-- Initial Welcome & Multi-File Dropzone -->
+        <div class="welcome-state" id="welcomeState">
+          <div class="welcome-card" id="welcomeDropCard">
+            <div style="font-size:38px;">📊 📝 📑</div>
+            <div class="welcome-title">拖入两个文件，立即开始多行智能对比</div>
+            <p class="welcome-desc">
+              专为长文本与多行单元格设计：原生支持 <b>Excel 单元格自动换行完整展开</b>、<b>单元格内逐字增删标红</b>、<b>智能对齐增删行不错位</b>，以及 Word 段落/内嵌表格、Markdown 与代码对比。<br />
+              <span style="font-size:12px;color:var(--text-muted);">100% 本地内存离线解析，文档绝不上传网络。可一次框选两个文件直接拖入此处。</span>
+            </p>
+            <div class="format-tags">
+              <span class="format-tag">Excel (.xlsx / .xlsm)</span>
+              <span class="format-tag">CSV / TSV (自动识别 UTF-8 &amp; GBK)</span>
+              <span class="format-tag">Word (.docx 段落 + 内嵌表格)</span>
+              <span class="format-tag">Markdown (.md 结构预览 &amp; 源码)</span>
+              <span class="format-tag">JSON / XML / YAML / 代码 / TXT</span>
+            </div>
+            <div class="welcome-actions">
+              <button class="btn btn-primary" id="pickBothBtn">选择两个文件对比...</button>
+              <button class="btn" id="welcomePasteBtn">粘贴两段文本对比</button>
+              <input type="file" id="multiFileInput" class="hidden" multiple accept=".xlsx,.xlsm,.csv,.tsv,.docx,.md,.markdown,.txt,.json,.xml,.yaml,.yml,.c,.h,.cpp,.py,.js,.ts,.java,.html,.css,.sql,.log" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Rendered Diff Output Container -->
+        <div id="diffRenderRoot" class="hidden" style="flex:1;min-height:0;display:flex;flex-direction:column;"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Paste Text / CSV / Markdown Modal -->
+  <div class="modal-backdrop hidden" id="pasteModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span>粘贴文本直接对比</span>
+        <button class="btn btn-icon" id="closePasteModalBtn">✕</button>
+      </div>
+      <div class="modal-body">
+        <div>
+          <div style="margin-bottom:6px;font-weight:600;color:var(--text-secondary);">基准内容 (左侧旧稿)</div>
+          <textarea id="pasteLeftArea" placeholder="在此粘贴旧版文本、Markdown、JSON 或从 Excel 复制的表格内容..."></textarea>
+        </div>
+        <div>
+          <div style="margin-bottom:6px;font-weight:600;color:var(--text-secondary);">对比内容 (右侧新稿)</div>
+          <textarea id="pasteRightArea" placeholder="在此粘贴新版文本、Markdown、JSON 或从 Excel 复制的表格内容..."></textarea>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span style="color:var(--text-secondary);">解析格式：</span>
+          <select class="select-ctrl" id="pasteFormatSelect">
+            <option value="auto">自动识别 (表格 TSV/CSV / JSON / Markdown / 文本)</option>
+            <option value="text">纯文本</option>
+            <option value="markdown">Markdown 文档</option>
+            <option value="tsv">Excel 粘贴表格 (Tab 分隔)</option>
+            <option value="csv">CSV 表格 (逗号分隔)</option>
+            <option value="json">JSON (自动格式化)</option>
+          </select>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" id="cancelPasteBtn">取消</button>
+          <button class="btn btn-primary" id="confirmPasteBtn">开始对比</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="js/zip-xml.js"></script>
+  <script src="js/parsers.js"></script>
+  <script src="js/diff-engine.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
