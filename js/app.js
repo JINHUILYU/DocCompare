@@ -29,6 +29,9 @@
     activeDiffIdx: -1,
     outlineVisible: false,
     currentResult: null,
+    zoomLevel: 1.0,
+    isFitWidthActive: false,
+    lastTableNaturalWidth: 0,
   };
 
   // DOM References
@@ -87,6 +90,25 @@
     pasteLeftArea: document.getElementById('pasteLeftArea'),
     pasteRightArea: document.getElementById('pasteRightArea'),
     pasteFormatSelect: document.getElementById('pasteFormatSelect'),
+    brandHomeBtn: document.getElementById('brandHomeBtn'),
+    reloadFilesBtn: document.getElementById('reloadFilesBtn'),
+    historyModalBtn: document.getElementById('historyModalBtn'),
+    historyCountBadge: document.getElementById('historyCountBadge'),
+    welcomeHistoryCard: document.getElementById('welcomeHistoryCard'),
+    welcomeHistoryTotal: document.getElementById('welcomeHistoryTotal'),
+    welcomeHistorySearch: document.getElementById('welcomeHistorySearch'),
+    welcomeClearHistoryBtn: document.getElementById('welcomeClearHistoryBtn'),
+    welcomeHistoryList: document.getElementById('welcomeHistoryList'),
+    historyModal: document.getElementById('historyModal'),
+    closeHistoryModalBtn: document.getElementById('closeHistoryModalBtn'),
+    modalHistorySearch: document.getElementById('modalHistorySearch'),
+    modalClearHistoryBtn: document.getElementById('modalClearHistoryBtn'),
+    modalHistoryList: document.getElementById('modalHistoryList'),
+    zoomOutBtn: document.getElementById('zoomOutBtn'),
+    zoomInBtn: document.getElementById('zoomInBtn'),
+    zoomSelect: document.getElementById('zoomSelect'),
+    zoomFitBtn: document.getElementById('zoomFitBtn'),
+    updateAvailableBtn: document.getElementById('updateAvailableBtn'),
   };
 
   function escapeHtml(str) {
@@ -158,7 +180,7 @@
     slot.classList.add('loaded');
     nameEl.classList.remove('placeholder');
     nameEl.textContent = doc.fileName;
-    nameEl.title = doc.fileName;
+    nameEl.title = doc.filePath || doc.fileName;
     if (doc.kind === 'table') {
       const totalRows = doc.sheets.reduce((acc, s) => acc + s.rows.length, 0);
       metaEl.textContent = `${doc.formatLabel} · ${doc.sheets.length} 表 / ${totalRows} 行`;
@@ -181,7 +203,7 @@
       state.keyColValue = 'auto';
       state.expandedHunks.clear();
       if (state.leftDoc && state.rightDoc) {
-        recomputeAndRender(true);
+        recomputeAndRender(true, true);
       }
     } catch (err) {
       alert(`解析文件 "${file.name}" 失败：\n${err.message || err}`);
@@ -199,7 +221,7 @@
       state.customColWidths.clear();
       state.keyColValue = 'auto';
       state.expandedHunks.clear();
-      recomputeAndRender(true);
+      recomputeAndRender(true, true);
     } catch (err) {
       alert(`文件解析失败：\n${err.message || err}`);
     }
@@ -293,9 +315,182 @@
 
     el.tableControlsGroup.classList.toggle('hidden', !isTable);
     el.hideSameColsChip.classList.toggle('hidden', !isTable);
+    el.zoomFitBtn.classList.toggle('hidden', !isTable);
     el.sheetsBar.classList.toggle('hidden', !(isTable && state.pairedSheets.length > 1));
     el.docViewGroup.classList.toggle('hidden', !canStructuredDoc);
     el.prettyJsonChip.classList.toggle('hidden', !hasJson);
+  }
+
+  // =========================================================
+  // Content-Only Lossless Zoom (True Column-Width + Typography Scaling) & Exact Fit-to-Page
+  // =========================================================
+  const MIN_ZOOM = 0.15;
+  const MAX_ZOOM = 2.0;
+
+  function clampZoom(z) {
+    if (!Number.isFinite(z)) return 1.0;
+    return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(z * 1000) / 1000));
+  }
+
+  function syncZoomSelectLabel(z) {
+    const pctText = `${Math.round(z * 100)}%`;
+    const matchedOption = Array.from(el.zoomSelect.options).find(
+      (opt) => !opt.hasAttribute('data-custom-zoom') && Math.abs(parseFloat(opt.value) - z) < 0.006
+    );
+    const existingCustom = el.zoomSelect.querySelector('option[data-custom-zoom]');
+    if (matchedOption) {
+      if (existingCustom) existingCustom.remove();
+      matchedOption.selected = true;
+    } else {
+      const customOpt = existingCustom || document.createElement('option');
+      customOpt.setAttribute('data-custom-zoom', '1');
+      customOpt.value = String(z);
+      customOpt.textContent = pctText;
+      if (!existingCustom) {
+        el.zoomSelect.insertBefore(customOpt, el.zoomSelect.firstChild);
+      }
+      customOpt.selected = true;
+    }
+  }
+
+  function syncExplicitTableTotalWidths() {
+    el.diffRenderRoot.querySelectorAll('table.diff-grid').forEach((tbl) => {
+      let sum = 0;
+      tbl.querySelectorAll('col').forEach((c) => {
+        sum += parseInt(c.style.width, 10) || 0;
+      });
+      if (sum > 0) {
+        tbl.style.width = `${sum}px`;
+      }
+    });
+  }
+
+  function applyScaledColWidthsInDom(z) {
+    el.diffRenderRoot.querySelectorAll('col[data-base-width]').forEach((colEl) => {
+      const baseW = parseFloat(colEl.getAttribute('data-base-width')) || 120;
+      const minW = colEl.hasAttribute('data-rownum-col') ? 20 : 22;
+      colEl.style.width = `${Math.max(minW, Math.floor(baseW * z))}px`;
+    });
+    syncExplicitTableTotalWidths();
+  }
+
+  function applyZoomLevel(newZoom, fromFitBtn) {
+    const z = clampZoom(newZoom);
+    state.zoomLevel = z;
+    state.isFitWidthActive = Boolean(fromFitBtn);
+    el.zoomFitBtn.classList.toggle('active', state.isFitWidthActive);
+    el.diffRenderRoot.style.setProperty('--z', String(z));
+    applyScaledColWidthsInDom(z);
+    syncZoomSelectLabel(z);
+
+    if (resolveComparisonMode() === 'table' && state.layout === 'split') {
+      syncSplitTableRowHeights();
+    }
+  }
+
+  function stepZoom(direction) {
+    const cur = state.zoomLevel;
+    const step = cur < 0.5 ? 0.05 : cur < 1.2 ? 0.1 : 0.15;
+    applyZoomLevel(Math.round((cur + direction * step) * 20) / 20, false);
+  }
+
+  function getActiveTableScrollPane() {
+    if (state.layout === 'unified') {
+      return document.getElementById('unifiedScrollContainer');
+    }
+    return document.getElementById('splitLeftPane');
+  }
+
+  /**
+   * Fit all visible columns strictly inside a single viewport width with ZERO horizontal scrollbar.
+   */
+  function fitColumnsExactlyToViewport() {
+    if (resolveComparisonMode() !== 'table' || state.lastTableNaturalWidth <= 0) {
+      applyZoomLevel(1.0, false);
+      return;
+    }
+
+    const pane = getActiveTableScrollPane();
+    let availW = pane && pane.clientWidth > 0 ? pane.clientWidth : el.diffRenderRoot.clientWidth;
+    if (!pane && state.layout === 'split') availW = Math.floor(availW / 2);
+
+    // First pass: estimate zoom ratio with a small safety margin for vertical scrollbar appearance
+    let z = clampZoom(Math.min(1.0, (availW - 4) / state.lastTableNaturalWidth));
+    state.zoomLevel = z;
+    state.isFitWidthActive = true;
+    el.zoomFitBtn.classList.add('active');
+    el.diffRenderRoot.style.setProperty('--z', String(z));
+    applyScaledColWidthsInDom(z);
+
+    // Second pass: measure actual live pane.clientWidth (after any vertical scrollbar appears!)
+    // and ensure sum of <col> widths never exceeds pane.clientWidth by even 1px.
+    const livePane = getActiveTableScrollPane();
+    if (livePane && livePane.clientWidth > 0 && livePane.scrollWidth > livePane.clientWidth) {
+      const targetPaneW = livePane.clientWidth - 1;
+      const firstTable = livePane.querySelector('table.diff-grid');
+      if (firstTable) {
+        const cols = Array.from(firstTable.querySelectorAll('col[data-base-width]'));
+        const rowNumCol = cols.find((c) => c.hasAttribute('data-rownum-col'));
+        const dataCols = cols.filter((c) => !c.hasAttribute('data-rownum-col'));
+        const baseSumData = dataCols.reduce(
+          (acc, c) => acc + (parseFloat(c.getAttribute('data-base-width')) || 120),
+          0
+        );
+        const rowNumBase = rowNumCol ? parseFloat(rowNumCol.getAttribute('data-base-width')) || 52 : 52;
+        const refinedZ = clampZoom(Math.min(1.0, targetPaneW / (rowNumBase + baseSumData + 2)));
+        state.zoomLevel = refinedZ;
+        el.diffRenderRoot.style.setProperty('--z', String(refinedZ));
+
+        const rnPx = Math.max(18, Math.floor(rowNumBase * refinedZ));
+        const budget = Math.max(dataCols.length * 16, targetPaneW - rnPx - 1);
+
+        // Apply exact pixel budget across both panes so total width <= livePane.clientWidth
+        el.diffRenderRoot.querySelectorAll('col[data-rownum-col]').forEach((c) => {
+          c.style.width = `${rnPx}px`;
+        });
+        if (baseSumData > 0 && dataCols.length > 0) {
+          const colWidthsPx = dataCols.map((dc) => {
+            const bW = parseFloat(dc.getAttribute('data-base-width')) || 120;
+            return Math.max(16, Math.floor((bW / baseSumData) * budget));
+          });
+          let over = rnPx + colWidthsPx.reduce((a, b) => a + b, 0) - targetPaneW;
+          while (over > 0) {
+            let maxIdx = 0;
+            for (let i = 1; i < colWidthsPx.length; i++) {
+              if (colWidthsPx[i] > colWidthsPx[maxIdx]) maxIdx = i;
+            }
+            if (colWidthsPx[maxIdx] <= 16) break;
+            colWidthsPx[maxIdx]--;
+            over--;
+          }
+          dataCols.forEach((dc, idx) => {
+            const colKey = dc.getAttribute('data-col-key');
+            const exactPx = colWidthsPx[idx];
+            el.diffRenderRoot.querySelectorAll(`col[data-col-key="${colKey}"]`).forEach((targetCol) => {
+              targetCol.style.width = `${exactPx}px`;
+            });
+          });
+        }
+        syncExplicitTableTotalWidths();
+      }
+    }
+
+    syncZoomSelectLabel(state.zoomLevel);
+    if (state.layout === 'split') {
+      syncSplitTableRowHeights();
+    }
+  }
+
+  function toggleFitTableWidth() {
+    if (resolveComparisonMode() !== 'table' || state.lastTableNaturalWidth <= 0) {
+      applyZoomLevel(1.0, false);
+      return;
+    }
+    if (state.isFitWidthActive) {
+      applyZoomLevel(1.0, false);
+    } else {
+      fitColumnsExactlyToViewport();
+    }
   }
 
   function parseKeyColOption() {
@@ -494,10 +689,15 @@
       handle.addEventListener('dblclick', (e) => {
         e.stopPropagation();
         state.customColWidths.delete(colKey);
+        state.isFitWidthActive = false;
+        el.zoomFitBtn.classList.remove('active');
         const fresh = computeColumnWidths(tableDiff, visibleCols).get(colKey) || 180;
+        const z = state.zoomLevel || 1;
         rootContainer.querySelectorAll(`col[data-col-key="${colKey}"]`).forEach((c) => {
-          c.style.width = `${fresh}px`;
+          c.setAttribute('data-base-width', String(fresh));
+          c.style.width = `${Math.max(22, Math.floor(fresh * z))}px`;
         });
+        syncExplicitTableTotalWidths();
         if (state.layout === 'split') syncSplitTableRowHeights();
       });
 
@@ -507,15 +707,23 @@
         const colEls = rootContainer.querySelectorAll(`col[data-col-key="${colKey}"]`);
         if (colEls.length === 0) return;
         const startX = e.clientX;
-        const startWidth = parseInt(colEls[0].style.width, 10) || colEls[0].offsetWidth || 160;
+        const zoomFactor = state.zoomLevel || 1;
+        const startBaseWidth =
+          parseFloat(colEls[0].getAttribute('data-base-width')) ||
+          Math.round((parseInt(colEls[0].style.width, 10) || 160) / zoomFactor);
         handle.classList.add('resizing');
+        state.isFitWidthActive = false;
+        el.zoomFitBtn.classList.remove('active');
 
         function onMove(ev) {
-          const newW = Math.max(64, startWidth + (ev.clientX - startX));
-          state.customColWidths.set(colKey, newW);
+          const newBaseW = Math.max(52, Math.round(startBaseWidth + (ev.clientX - startX) / zoomFactor));
+          const scaledPx = Math.max(22, Math.floor(newBaseW * zoomFactor));
+          state.customColWidths.set(colKey, newBaseW);
           colEls.forEach((c) => {
-            c.style.width = `${newW}px`;
+            c.setAttribute('data-base-width', String(newBaseW));
+            c.style.width = `${scaledPx}px`;
           });
+          syncExplicitTableTotalWidths();
         }
 
         function onUp() {
@@ -535,11 +743,16 @@
    * Build HTML table string for either unified or single side of split table.
    */
   function buildTableHtml(tableDiff, visibleCols, widthsMap, modeSide, query) {
+    const z = state.zoomLevel || 1;
     const rowNumWidth = modeSide === 'unified' ? 78 : 52;
-    let colgroup = `<colgroup><col style="width:${rowNumWidth}px;" />`;
+    const scaledRowNumW = Math.max(20, Math.floor(rowNumWidth * z));
+    let totalTablePx = scaledRowNumW;
+    let colgroup = `<colgroup><col data-rownum-col="1" data-base-width="${rowNumWidth}" style="width:${scaledRowNumW}px;" />`;
     for (const col of visibleCols) {
       const w = widthsMap.get(col.colKey) || 180;
-      colgroup += `<col data-col-key="${col.colKey}" style="width:${w}px;" />`;
+      const scaledW = Math.max(22, Math.floor(w * z));
+      totalTablePx += scaledW;
+      colgroup += `<col data-col-key="${col.colKey}" data-base-width="${w}" style="width:${scaledW}px;" />`;
     }
     colgroup += '</colgroup>';
 
@@ -658,7 +871,7 @@
 
     tbody += '</tbody>';
     const paneAttr = modeSide === 'left' || modeSide === 'right' ? `data-pane="${modeSide}"` : '';
-    return `<table class="diff-grid" ${paneAttr}>${colgroup}${thead}${tbody}</table>`;
+    return `<table class="diff-grid" style="width:${totalTablePx}px;" ${paneAttr}>${colgroup}${thead}${tbody}</table>`;
   }
 
   function renderTableView(tableDiff) {
@@ -674,6 +887,13 @@
     }
 
     const widthsMap = computeColumnWidths(tableDiff, visibleCols);
+    const rowNumW = state.layout === 'unified' ? 78 : 52;
+    let totalNaturalW = rowNumW + 4;
+    for (const col of visibleCols) {
+      totalNaturalW += widthsMap.get(col.colKey) || 180;
+    }
+    state.lastTableNaturalWidth = totalNaturalW;
+
     const note = hiddenColCount > 0 ? `已隐藏 ${hiddenColCount} 个无差异列` : '';
     renderStatsPills(tableDiff.stats, note);
     renderOutline(null);
@@ -1031,15 +1251,27 @@
     updateDiffNavUI();
   }
 
+  function updateReloadBtnVisibility() {
+    const canReloadDisk = Boolean(
+      hasNativeBridge() &&
+        state.leftDoc &&
+        state.rightDoc &&
+        state.leftDoc.filePath &&
+        state.rightDoc.filePath
+    );
+    el.reloadFilesBtn.classList.toggle('hidden', !canReloadDisk);
+  }
+
   /**
    * Main orchestrator: compute diffs and render active view.
    */
-  function recomputeAndRender(recomputeAllSheets) {
+  function recomputeAndRender(recomputeAllSheets, shouldRecordHistory) {
     if (!state.leftDoc || !state.rightDoc) return;
 
     el.welcomeState.classList.add('hidden');
     el.diffRenderRoot.classList.remove('hidden');
     el.exportHtmlBtn.disabled = false;
+    updateReloadBtnVisibility();
 
     const mode = resolveComparisonMode();
     const diffOpts = {
@@ -1088,7 +1320,223 @@
       renderTextLineView(textDiff);
     }
 
+    if (mode === 'table' && state.isFitWidthActive && state.lastTableNaturalWidth > 0) {
+      fitColumnsExactlyToViewport();
+    } else {
+      el.diffRenderRoot.style.setProperty('--z', String(state.zoomLevel || 1));
+    }
+
     collectDiffAnchors(true);
+
+    if (shouldRecordHistory && global.HistoryStore && state.currentResult) {
+      global.HistoryStore.recordComparison(state.leftDoc, state.rightDoc, state.currentResult, {
+        layout: state.layout,
+        docView: state.docView,
+        zoom: state.zoomLevel,
+      });
+    }
+  }
+
+  // =========================================================
+  // Comparison History Rendering & Restoration
+  // =========================================================
+  function formatHistoryTime(ts) {
+    if (!ts) return '';
+    const diffSec = Math.floor((Date.now() - ts) / 1000);
+    if (diffSec < 60) return '刚刚';
+    const d = new Date(ts);
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate()
+    ) {
+      return `今天 ${hhmm}`;
+    }
+    const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    if (
+      d.getFullYear() === yest.getFullYear() &&
+      d.getMonth() === yest.getMonth() &&
+      d.getDate() === yest.getDate()
+    ) {
+      return `昨天 ${hhmm}`;
+    }
+    if (d.getFullYear() === now.getFullYear()) {
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
+    }
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
+  }
+
+  function formatDirHint(leftPath, rightPath) {
+    if (!leftPath && !rightPath) return '本地快照';
+    function parentDir(p) {
+      if (!p) return '';
+      const parts = p.replace(/\\/g, '/').split('/').filter(Boolean);
+      if (parts.length <= 2) return '/' + parts.slice(0, -1).join('/');
+      return '…/' + parts.slice(-3, -1).join('/');
+    }
+    const dA = parentDir(leftPath);
+    const dB = parentDir(rightPath);
+    return dA === dB ? dA : `${dA} ⇄ ${dB}`;
+  }
+
+  function kindIcon(kind) {
+    if (kind === 'table') return '📊';
+    if (kind === 'document') return '📝';
+    if (kind === 'markdown') return '📑';
+    return '📄';
+  }
+
+  function buildHistoryListHtml(entries, filterQuery) {
+    const q = (filterQuery || '').trim().toLowerCase();
+    const filtered = q
+      ? entries.filter(
+          (it) =>
+            (it.leftName && it.leftName.toLowerCase().includes(q)) ||
+            (it.rightName && it.rightName.toLowerCase().includes(q)) ||
+            (it.leftPath && it.leftPath.toLowerCase().includes(q)) ||
+            (it.rightPath && it.rightPath.toLowerCase().includes(q))
+        )
+      : entries;
+
+    if (filtered.length === 0) {
+      return `<div class="history-empty-tip">${
+        entries.length === 0 ? '暂无对比历史记录，对比过的文件会自动保存在这里' : '没有匹配该关键词的历史记录'
+      }</div>`;
+    }
+
+    return filtered
+      .map((item) => {
+        const st = item.stats || { mod: 0, ins: 0, del: 0, eq: 0 };
+        const hasDiff = st.mod + st.ins + st.del > 0;
+        let statsHtml = '';
+        if (!hasDiff) {
+          statsHtml = `<span class="stat-pill ins">✓ 一致</span>`;
+        } else {
+          if (st.mod > 0) statsHtml += `<span class="stat-pill mod">改 ${st.mod}</span>`;
+          if (st.ins > 0) statsHtml += `<span class="stat-pill ins">增 ${st.ins}</span>`;
+          if (st.del > 0) statsHtml += `<span class="stat-pill del">删 ${st.del}</span>`;
+        }
+
+        const pinCls = item.pinned ? 'pinned' : '';
+        const pinChar = item.pinned ? '★' : '☆';
+        const fullTooltip =
+          item.leftPath && item.rightPath
+            ? `基准: ${item.leftPath}\n对比: ${item.rightPath}\n点击直接加载`
+            : `${item.leftName} ⇄ ${item.rightName}\n点击直接加载`;
+
+        const subInfo = `${item.formatLabel || '文档'} · ${formatDirHint(item.leftPath, item.rightPath)} · ${formatHistoryTime(item.updatedAt)}`;
+
+        return `<div class="history-item" data-history-id="${escapeHtml(item.id)}" title="${escapeHtml(fullTooltip)}">
+          <button type="button" class="history-pin-btn ${pinCls}" data-pin-id="${escapeHtml(item.id)}" title="${item.pinned ? '取消置顶收藏' : '收藏置顶该对比组合'}">${pinChar}</button>
+          <span class="history-icon">${kindIcon(item.kind)}</span>
+          <div class="history-main">
+            <div class="history-names">
+              <span class="history-fname">${escapeHtml(item.leftName)}</span>
+              <span class="history-arrow">⇄</span>
+              <span class="history-fname">${escapeHtml(item.rightName)}</span>
+            </div>
+            <div class="history-sub">${escapeHtml(subInfo)}</div>
+          </div>
+          <div class="history-stats">${statsHtml}</div>
+          <button type="button" class="history-del-btn" data-del-id="${escapeHtml(item.id)}" title="删除此条历史记录">✕</button>
+        </div>`;
+      })
+      .join('');
+  }
+
+  function bindHistoryContainerEvents(container) {
+    container.querySelectorAll('[data-pin-id]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const id = btn.getAttribute('data-pin-id');
+        global.HistoryStore.togglePin(id);
+      });
+    });
+
+    container.querySelectorAll('[data-del-id]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const id = btn.getAttribute('data-del-id');
+        global.HistoryStore.removeEntry(id);
+      });
+    });
+
+    container.querySelectorAll('.history-item').forEach((row) => {
+      row.addEventListener('click', async () => {
+        const id = row.getAttribute('data-history-id');
+        try {
+          const res = await global.HistoryStore.loadEntryData(id);
+          el.historyModal.classList.add('hidden');
+          if (!res.handledByNative) {
+            applyRestoredDocs(res.leftDoc, res.rightDoc, res.meta);
+          }
+        } catch (err) {
+          alert(err.message || String(err));
+        }
+      });
+    });
+  }
+
+  function applyRestoredDocs(leftDoc, rightDoc, meta) {
+    state.leftDoc = leftDoc;
+    state.rightDoc = rightDoc;
+    updateSlotUI('left', leftDoc);
+    updateSlotUI('right', rightDoc);
+    state.activeSheetIndex = 0;
+    state.customColWidths.clear();
+    state.keyColValue = 'auto';
+    state.expandedHunks.clear();
+
+    if (meta && meta.prefs) {
+      if (meta.prefs.layout && (meta.prefs.layout === 'split' || meta.prefs.layout === 'unified')) {
+        state.layout = meta.prefs.layout;
+        el.layoutSegmented.querySelectorAll('button').forEach((b) => {
+          b.classList.toggle('active', b.getAttribute('data-layout') === state.layout);
+        });
+      }
+      if (meta.prefs.docView && (meta.prefs.docView === 'structured' || meta.prefs.docView === 'source')) {
+        state.docView = meta.prefs.docView;
+        el.docViewSegmented.querySelectorAll('button').forEach((b) => {
+          b.classList.toggle('active', b.getAttribute('data-docview') === state.docView);
+        });
+      }
+      if (typeof meta.prefs.zoom === 'number') {
+        applyZoomLevel(meta.prefs.zoom, false);
+      }
+    }
+    recomputeAndRender(true, true);
+  }
+
+  function refreshHistoryViews() {
+    if (!global.HistoryStore) return;
+    const list = global.HistoryStore.getList();
+    const count = list.length;
+
+    // Top bar badge
+    el.historyCountBadge.textContent = String(count);
+    el.historyCountBadge.classList.toggle('hidden', count === 0);
+
+    // Welcome screen inline history card
+    el.welcomeHistoryCard.classList.toggle('hidden', count === 0);
+    el.welcomeState.classList.toggle('no-history', count === 0);
+    el.welcomeHistoryTotal.textContent = `(${count} 条)`;
+    el.welcomeHistoryList.innerHTML = buildHistoryListHtml(list, el.welcomeHistorySearch.value);
+    bindHistoryContainerEvents(el.welcomeHistoryList);
+
+    // Modal list
+    el.modalHistoryList.innerHTML = buildHistoryListHtml(list, el.modalHistorySearch.value);
+    bindHistoryContainerEvents(el.modalHistoryList);
+  }
+
+  function showHomeView() {
+    el.diffRenderRoot.classList.add('hidden');
+    el.outlineSidebar.classList.add('hidden');
+    el.sheetsBar.classList.add('hidden');
+    el.welcomeState.classList.remove('hidden');
+    refreshHistoryViews();
   }
 
   /**
@@ -1329,7 +1777,7 @@ html, body { overflow: auto !important; height: auto !important; }
       state.rightDoc = tmp;
       updateSlotUI('left', state.leftDoc);
       updateSlotUI('right', state.rightDoc);
-      if (state.leftDoc && state.rightDoc) recomputeAndRender(true);
+      if (state.leftDoc && state.rightDoc) recomputeAndRender(true, true);
     });
 
     // Layout Segmented (Split vs Unified)
@@ -1412,8 +1860,68 @@ html, body { overflow: auto !important; height: auto !important; }
     el.prevDiffBtn.addEventListener('click', () => jumpToDiff(-1));
     el.nextDiffBtn.addEventListener('click', () => jumpToDiff(1));
 
-    // Keyboard shortcuts: [ and ] for prev/next diff
+    // Zoom toolbar buttons, trackpad pinch, Cmd/Ctrl + wheel, and keyboard shortcuts
+    el.zoomOutBtn.addEventListener('click', () => stepZoom(-1));
+    el.zoomInBtn.addEventListener('click', () => stepZoom(1));
+    el.zoomSelect.addEventListener('change', () => {
+      applyZoomLevel(parseFloat(el.zoomSelect.value), false);
+    });
+    el.zoomFitBtn.addEventListener('click', toggleFitTableWidth);
+
+    // Trackpad pinch-to-zoom (macOS WebKit gesture events)
+    let gestureStartZoom = 1.0;
+    window.addEventListener(
+      'gesturestart',
+      (e) => {
+        e.preventDefault();
+        gestureStartZoom = state.zoomLevel;
+      },
+      { passive: false }
+    );
+    window.addEventListener(
+      'gesturechange',
+      (e) => {
+        e.preventDefault();
+        if (typeof e.scale === 'number' && e.scale > 0) {
+          applyZoomLevel(gestureStartZoom * e.scale, false);
+        }
+      },
+      { passive: false }
+    );
+
+    // Cmd / Ctrl + mouse wheel (also handles Chromium/WebKit ctrl-wheel pinch)
+    window.addEventListener(
+      'wheel',
+      (e) => {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          const factor = Math.exp(-e.deltaY * 0.0045);
+          applyZoomLevel(state.zoomLevel * factor, false);
+        }
+      },
+      { passive: false }
+    );
+
+    // Keyboard shortcuts: [ / ] for diff nav, Cmd/Ctrl + (- / = / + / 0) for zoom
     window.addEventListener('keydown', (e) => {
+      if (e.metaKey || e.ctrlKey) {
+        if (e.key === '=' || e.key === '+') {
+          e.preventDefault();
+          stepZoom(1);
+          return;
+        }
+        if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          stepZoom(-1);
+          return;
+        }
+        if (e.key === '0') {
+          e.preventDefault();
+          if (e.altKey) toggleFitTableWidth();
+          else applyZoomLevel(1.0, false);
+          return;
+        }
+      }
       const tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === '[') {
@@ -1426,7 +1934,9 @@ html, body { overflow: auto !important; height: auto !important; }
     });
 
     window.addEventListener('resize', () => {
-      if (resolveComparisonMode() === 'table' && state.layout === 'split') {
+      if (state.isFitWidthActive && resolveComparisonMode() === 'table') {
+        fitColumnsExactlyToViewport();
+      } else if (resolveComparisonMode() === 'table' && state.layout === 'split') {
         syncSplitTableRowHeights();
       }
     });
@@ -1462,7 +1972,59 @@ html, body { overflow: auto !important; height: auto !important; }
       state.activeSheetIndex = 0;
       state.customColWidths.clear();
       closePasteModal();
-      recomputeAndRender(true);
+      recomputeAndRender(true, true);
+    });
+
+    // Brand Home & History Modal & Reload Disk Files & Native Update Pill
+    el.brandHomeBtn.addEventListener('click', showHomeView);
+
+    el.updateAvailableBtn.addEventListener('click', () => {
+      if (hasNativeBridge()) {
+        postNativeMessage({ action: 'showUpdatePrompt' });
+      }
+    });
+
+    el.reloadFilesBtn.addEventListener('click', () => {
+      if (
+        hasNativeBridge() &&
+        state.leftDoc &&
+        state.rightDoc &&
+        state.leftDoc.filePath &&
+        state.rightDoc.filePath
+      ) {
+        postNativeMessage({
+          action: 'reloadPaths',
+          leftPath: state.leftDoc.filePath,
+          rightPath: state.rightDoc.filePath,
+        });
+      }
+    });
+
+    function openHistoryModal() {
+      refreshHistoryViews();
+      el.historyModal.classList.remove('hidden');
+      el.modalHistorySearch.focus();
+    }
+    function closeHistoryModal() {
+      el.historyModal.classList.add('hidden');
+    }
+
+    el.historyModalBtn.addEventListener('click', openHistoryModal);
+    el.closeHistoryModalBtn.addEventListener('click', closeHistoryModal);
+    el.historyModal.addEventListener('click', (e) => {
+      if (e.target === el.historyModal) closeHistoryModal();
+    });
+
+    el.welcomeHistorySearch.addEventListener('input', refreshHistoryViews);
+    el.modalHistorySearch.addEventListener('input', refreshHistoryViews);
+
+    el.welcomeClearHistoryBtn.addEventListener('click', () => {
+      if (global.HistoryStore.getList().length === 0) return;
+      global.HistoryStore.clearAll(true);
+    });
+    el.modalClearHistoryBtn.addEventListener('click', () => {
+      if (global.HistoryStore.getList().length === 0) return;
+      global.HistoryStore.clearAll(true);
     });
   }
 
@@ -1500,7 +2062,7 @@ html, body { overflow: auto !important; height: auto !important; }
         updateSlotUI('right', docB);
       }
       if (state.leftDoc && state.rightDoc) {
-        recomputeAndRender(true);
+        recomputeAndRender(true, true);
       }
     } catch (_) {
       // Static server without /api/init — ignore silently
@@ -1510,13 +2072,22 @@ html, body { overflow: auto !important; height: auto !important; }
   // =========================================================
   // macOS Native Desktop App Bridge (window.NativeHost)
   // =========================================================
+  async function hydrateNativeItem(item) {
+    if (!item) return null;
+    const doc = item.preParsedDoc
+      ? item.preParsedDoc
+      : await parseFileInput({ name: item.fileName, buffer: base64ToArrayBuffer(item.base64) });
+    if (item.filePath) {
+      doc.filePath = item.filePath;
+    }
+    return doc;
+  }
+
   global.NativeHost = {
     async loadNativeItem(side, item) {
       if (!item) return;
       try {
-        const doc = item.preParsedDoc
-          ? item.preParsedDoc
-          : await parseFileInput({ name: item.fileName, buffer: base64ToArrayBuffer(item.base64) });
+        const doc = await hydrateNativeItem(item);
         if (side === 'left') state.leftDoc = doc;
         else state.rightDoc = doc;
         updateSlotUI(side, doc);
@@ -1525,34 +2096,59 @@ html, body { overflow: auto !important; height: auto !important; }
         state.keyColValue = 'auto';
         state.expandedHunks.clear();
         if (state.leftDoc && state.rightDoc) {
-          recomputeAndRender(true);
+          recomputeAndRender(true, true);
         }
       } catch (err) {
         alert(`解析文件 "${item.fileName}" 失败：\n${err.message || err}`);
       }
     },
 
-    async loadNativePair(itemA, itemB) {
+    async loadNativePair(itemA, itemB, preserveViewPosition) {
       try {
-        const [docA, docB] = await Promise.all([
-          itemA.preParsedDoc
-            ? Promise.resolve(itemA.preParsedDoc)
-            : parseFileInput({ name: itemA.fileName, buffer: base64ToArrayBuffer(itemA.base64) }),
-          itemB.preParsedDoc
-            ? Promise.resolve(itemB.preParsedDoc)
-            : parseFileInput({ name: itemB.fileName, buffer: base64ToArrayBuffer(itemB.base64) }),
-        ]);
+        const prevSheet = state.activeSheetIndex;
+        const [docA, docB] = await Promise.all([hydrateNativeItem(itemA), hydrateNativeItem(itemB)]);
         state.leftDoc = docA;
         state.rightDoc = docB;
         updateSlotUI('left', docA);
         updateSlotUI('right', docB);
-        state.activeSheetIndex = 0;
-        state.customColWidths.clear();
-        state.keyColValue = 'auto';
-        state.expandedHunks.clear();
-        recomputeAndRender(true);
+        if (!preserveViewPosition) {
+          state.activeSheetIndex = 0;
+          state.customColWidths.clear();
+          state.keyColValue = 'auto';
+          state.expandedHunks.clear();
+        } else if (docA.sheets || docB.sheets) {
+          const maxSh = Math.max((docA.sheets || []).length, (docB.sheets || []).length);
+          state.activeSheetIndex = Math.min(prevSheet, Math.max(0, maxSh - 1));
+        }
+        el.historyModal.classList.add('hidden');
+        recomputeAndRender(true, true);
       } catch (err) {
         alert(`文件解析失败：\n${err.message || err}`);
+      }
+    },
+
+    restoreHistorySnapshot(snapshotPayload, meta, fallbackNotice) {
+      el.historyModal.classList.add('hidden');
+      if (snapshotPayload && snapshotPayload.leftDoc && snapshotPayload.rightDoc) {
+        applyRestoredDocs(snapshotPayload.leftDoc, snapshotPayload.rightDoc, meta);
+        if (fallbackNotice) {
+          setTimeout(() => alert(fallbackNotice), 60);
+        }
+      } else if (fallbackNotice) {
+        alert(fallbackNotice);
+      }
+    },
+
+    receiveHistoryList(list) {
+      if (global.HistoryStore) {
+        global.HistoryStore.receiveNativeHistoryList(list);
+      }
+    },
+
+    notifyUpdateAvailable(versionTag) {
+      if (el.updateAvailableBtn && versionTag) {
+        el.updateAvailableBtn.textContent = `⬆ 新版 ${versionTag}`;
+        el.updateAvailableBtn.classList.remove('hidden');
       }
     },
 
@@ -1635,10 +2231,41 @@ html, body { overflow: auto !important; height: auto !important; }
         case 'toggleTheme':
           el.themeToggleBtn.click();
           break;
+        case 'showHistory':
+          if (el.historyModal.classList.contains('hidden')) {
+            el.historyModalBtn.click();
+          } else {
+            el.historyModal.classList.add('hidden');
+          }
+          break;
+        case 'goHome':
+          showHomeView();
+          break;
+        case 'reloadFiles':
+          if (!el.reloadFilesBtn.classList.contains('hidden')) {
+            el.reloadFilesBtn.click();
+          }
+          break;
+        case 'zoomIn':
+          stepZoom(1);
+          break;
+        case 'zoomOut':
+          stepZoom(-1);
+          break;
+        case 'zoomReset':
+          applyZoomLevel(1.0, false);
+          break;
+        case 'zoomFitWidth':
+          toggleFitTableWidth();
+          break;
       }
     },
   };
 
   setupEvents();
+  if (global.HistoryStore) {
+    global.HistoryStore.subscribe(refreshHistoryViews);
+    global.HistoryStore.init();
+  }
   checkLocalCliBootstrap();
 })(window);

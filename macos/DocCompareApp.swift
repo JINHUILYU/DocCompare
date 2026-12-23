@@ -1,6 +1,486 @@
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
+import CryptoKit
+
+// MARK: - GitHub Release Auto-Updater
+struct ReleaseInfo {
+    let tagName: String
+    let version: String
+    let htmlURL: URL
+    let notes: String
+    let appZipURL: URL?
+    let appZipName: String?
+    let sha256URL: URL?
+}
+
+final class GitHubUpdater: NSObject, URLSessionDownloadDelegate {
+    static let repoSlug = "JINHUILYU/DocCompare"
+    static let releasesPageURL = URL(string: "https://github.com/JINHUILYU/DocCompare/releases")!
+
+    weak var hostWindow: NSWindow?
+    var onUpdateDetected: ((ReleaseInfo) -> Void)?
+
+    private(set) var cachedRelease: ReleaseInfo?
+    private var downloadTask: URLSessionDownloadTask?
+    private var downloadSession: URLSession?
+    private var activeRelease: ReleaseInfo?
+    private var expectedSHA256: String?
+
+    // Progress Sheet UI
+    private var progressPanel: NSPanel?
+    private var progressBar: NSProgressIndicator?
+    private var progressLabel: NSTextField?
+
+    var currentVersion: String {
+        return (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+    }
+
+    static func isVersion(_ remote: String, newerThan local: String) -> Bool {
+        func parseParts(_ v: String) -> [Int] {
+            let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression)
+                .split(separator: "-").first.map(String.init) ?? v
+            return clean.split(separator: ".").map { Int($0) ?? 0 }
+        }
+        let r = parseParts(remote)
+        let l = parseParts(local)
+        let count = max(r.count, l.count)
+        for i in 0..<count {
+            let rv = i < r.count ? r[i] : 0
+            let lv = i < l.count ? l[i] : 0
+            if rv != lv { return rv > lv }
+        }
+        return false
+    }
+
+    func checkForUpdates(silent: Bool) {
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(Self.repoSlug)/releases/latest") else { return }
+        var req = URLRequest(url: apiURL)
+        req.timeoutInterval = 12
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("DocCompare-macOS/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let error = error {
+                    if !silent {
+                        self.promptNetworkFallback("无法连接 GitHub 检查更新：\(error.localizedDescription)")
+                    }
+                    return
+                }
+                guard let http = response as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tagName = json["tag_name"] as? String else {
+                    if !silent {
+                        self.promptNetworkFallback("获取 GitHub 最新版本信息失败，请稍后重试。")
+                    }
+                    return
+                }
+
+                let cleanVer = tagName.replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression)
+                let htmlStr = (json["html_url"] as? String) ?? Self.releasesPageURL.absoluteString
+                let htmlURL = URL(string: htmlStr) ?? Self.releasesPageURL
+                let notes = (json["body"] as? String) ?? "暂无详细更新说明。"
+
+                var zipURL: URL?
+                var zipName: String?
+                var shaURL: URL?
+
+                if let assets = json["assets"] as? [[String: Any]] {
+                    for asset in assets {
+                        guard let name = asset["name"] as? String,
+                              let dlStr = asset["browser_download_url"] as? String,
+                              let dlURL = URL(string: dlStr) else { continue }
+                        if name.hasSuffix(".app.zip") {
+                            zipURL = dlURL
+                            zipName = name
+                        } else if name == "SHA256SUMS.txt" {
+                            shaURL = dlURL
+                        }
+                    }
+                }
+
+                let info = ReleaseInfo(
+                    tagName: tagName,
+                    version: cleanVer,
+                    htmlURL: htmlURL,
+                    notes: notes,
+                    appZipURL: zipURL,
+                    appZipName: zipName,
+                    sha256URL: shaURL
+                )
+
+                if Self.isVersion(info.version, newerThan: self.currentVersion) {
+                    self.cachedRelease = info
+                    self.onUpdateDetected?(info)
+                    let skipped = UserDefaults.standard.string(forKey: "DocCompareSkippedVersion")
+                    if !silent || skipped != info.version {
+                        self.presentUpdateAvailableAlert(info)
+                    }
+                } else if !silent {
+                    let alert = NSAlert()
+                    alert.messageText = "当前已是最新版本"
+                    alert.informativeText = "你正在使用的 DocCompare v\(self.currentVersion) 已是 GitHub 上的最新发布版本。"
+                    alert.alertStyle = .informational
+                    alert.addButton(withTitle: "好")
+                    self.runAlert(alert)
+                }
+            }
+        }.resume()
+    }
+
+    func presentCachedOrCheck() {
+        if let info = cachedRelease, Self.isVersion(info.version, newerThan: currentVersion) {
+            presentUpdateAvailableAlert(info)
+        } else {
+            checkForUpdates(silent: false)
+        }
+    }
+
+    func presentUpdateAvailableAlert(_ info: ReleaseInfo) {
+        let alert = NSAlert()
+        alert.messageText = "发现新版本 DocCompare \(info.tagName)"
+        alert.informativeText = "当前版本：v\(currentVersion)  →  最新版本：v\(info.version)\n更新过程中会自动保留你所有的对比历史记录。"
+        alert.alertStyle = .informational
+
+        // Scrollable release notes accessory view
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 170))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 420, height: 170))
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.textContainerInset = NSSize(width: 8, height: 8)
+        textView.font = NSFont.systemFont(ofSize: 12.5)
+        textView.string = info.notes
+        scroll.documentView = textView
+        alert.accessoryView = scroll
+
+        if info.appZipURL != nil {
+            alert.addButton(withTitle: "立即下载并更新")
+            alert.addButton(withTitle: "稍后提醒")
+            alert.addButton(withTitle: "跳过此版本")
+        } else {
+            alert.addButton(withTitle: "前往 GitHub 下载")
+            alert.addButton(withTitle: "稍后提醒")
+        }
+
+        let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            guard let self = self else { return }
+            if info.appZipURL != nil {
+                if resp == .alertFirstButtonReturn {
+                    self.startInAppUpdate(info)
+                } else if resp == .alertThirdButtonReturn {
+                    UserDefaults.standard.set(info.version, forKey: "DocCompareSkippedVersion")
+                }
+            } else if resp == .alertFirstButtonReturn {
+                NSWorkspace.shared.open(info.htmlURL)
+            }
+        }
+
+        if let win = hostWindow {
+            alert.beginSheetModal(for: win, completionHandler: handleChoice)
+        } else {
+            handleChoice(alert.runModal())
+        }
+    }
+
+    private func startInAppUpdate(_ info: ReleaseInfo) {
+        guard let zipURL = info.appZipURL else {
+            NSWorkspace.shared.open(info.htmlURL)
+            return
+        }
+
+        let appPath = Bundle.main.bundleURL.path
+        let parentDir = (appPath as NSString).deletingLastPathComponent
+        if appPath.hasPrefix("/Volumes/") || !FileManager.default.isWritableFile(atPath: parentDir) {
+            let alert = NSAlert()
+            alert.messageText = "当前目录不支持原地覆盖更新"
+            alert.informativeText = "请先将 DocCompare.app 拖入系统的“应用程序 (/Applications)”文件夹中运行，或直接打开 GitHub 页面下载新版安装包。"
+            alert.addButton(withTitle: "前往 GitHub 下载")
+            alert.addButton(withTitle: "取消")
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSWorkspace.shared.open(info.htmlURL)
+            }
+            return
+        }
+
+        activeRelease = info
+        expectedSHA256 = nil
+        showProgressSheet(title: "正在准备更新 DocCompare \(info.tagName)...")
+
+        // Fetch SHA256SUMS.txt first if available, then download .app.zip
+        if let shaURL = info.sha256URL, let zipName = info.appZipName {
+            var req = URLRequest(url: shaURL)
+            req.timeoutInterval = 10
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+                if let data = data, let text = String(data: data, encoding: .utf8) {
+                    for line in text.components(separatedBy: .newlines) {
+                        let parts = line.trimmingCharacters(in: .whitespaces).split(whereSeparator: { $0.isWhitespace })
+                        if parts.count >= 2, String(parts.last!) == zipName {
+                            self?.expectedSHA256 = String(parts.first!).lowercased()
+                            break
+                        }
+                    }
+                }
+                DispatchQueue.main.async {
+                    self?.beginZipDownload(url: zipURL)
+                }
+            }.resume()
+        } else {
+            beginZipDownload(url: zipURL)
+        }
+    }
+
+    private func beginZipDownload(url: URL) {
+        progressLabel?.stringValue = "正在从 GitHub 下载更新包..."
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForResource = 180
+        let session = URLSession(configuration: cfg, delegate: self, delegateQueue: .main)
+        downloadSession = session
+        let task = session.downloadTask(with: url)
+        downloadTask = task
+        task.resume()
+    }
+
+    // MARK: - URLSessionDownloadDelegate
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        if totalBytesExpectedToWrite > 0 {
+            let pct = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) * 100.0
+            progressBar?.isIndeterminate = false
+            progressBar?.doubleValue = pct
+            let mbDone = Double(totalBytesWritten) / 1_048_576.0
+            let mbTotal = Double(totalBytesExpectedToWrite) / 1_048_576.0
+            progressLabel?.stringValue = String(format: "正在下载更新包... %.0f%% (%.2f MB / %.2f MB)", pct, mbDone, mbTotal)
+        } else {
+            let mbDone = Double(totalBytesWritten) / 1_048_576.0
+            progressLabel?.stringValue = String(format: "正在下载更新包... %.2f MB", mbDone)
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("DocCompareUpdate-\(UUID().uuidString)", isDirectory: true)
+        let savedZip = tempRoot.appendingPathComponent("update.app.zip")
+        let extractDir = tempRoot.appendingPathComponent("extracted", isDirectory: true)
+
+        do {
+            try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: location, to: savedZip)
+        } catch {
+            closeProgressSheet()
+            promptNetworkFallback("保存更新包失败：\(error.localizedDescription)")
+            return
+        }
+
+        progressBar?.isIndeterminate = true
+        progressBar?.startAnimation(nil)
+        progressLabel?.stringValue = "正在校验完整性并安装新版本..."
+
+        let expectedHash = expectedSHA256
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // 1. Optional SHA-256 verification
+            if let expected = expectedHash, !expected.isEmpty {
+                guard let zipData = try? Data(contentsOf: savedZip) else {
+                    DispatchQueue.main.async {
+                        self?.closeProgressSheet()
+                        self?.promptNetworkFallback("读取下载的更新包失败。")
+                    }
+                    return
+                }
+                let actual = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined().lowercased()
+                if actual != expected {
+                    try? FileManager.default.removeItem(at: tempRoot)
+                    DispatchQueue.main.async {
+                        self?.closeProgressSheet()
+                        self?.promptNetworkFallback("更新包 SHA-256 校验不一致，已中止安装以保护系统安全。")
+                    }
+                    return
+                }
+            }
+
+            // 2. Extract .app.zip with /usr/bin/ditto
+            let ditto = Process()
+            ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            ditto.arguments = ["-x", "-k", savedZip.path, extractDir.path]
+            try? ditto.run()
+            ditto.waitUntilExit()
+
+            let newAppURL = extractDir.appendingPathComponent("DocCompare.app", isDirectory: true)
+            let newExecURL = newAppURL.appendingPathComponent("Contents/MacOS/DocCompare")
+            guard ditto.terminationStatus == 0,
+                  FileManager.default.isExecutableFile(atPath: newExecURL.path) else {
+                try? FileManager.default.removeItem(at: tempRoot)
+                DispatchQueue.main.async {
+                    self?.closeProgressSheet()
+                    self?.promptNetworkFallback("解压更新包失败，请前往 GitHub Releases 手动下载安装。")
+                }
+                return
+            }
+
+            // 3. Clear quarantine extended attributes on extracted bundle
+            let xattr = Process()
+            xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            xattr.arguments = ["-cr", newAppURL.path]
+            try? xattr.run()
+            xattr.waitUntilExit()
+
+            DispatchQueue.main.async {
+                self?.closeProgressSheet()
+                self?.launchAtomicSwapAndRestart(newAppURL: newAppURL, tempRoot: tempRoot)
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let error = error as NSError? else { return }
+        if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled {
+            return
+        }
+        closeProgressSheet()
+        promptNetworkFallback("下载更新包失败：\(error.localizedDescription)")
+    }
+
+    private func launchAtomicSwapAndRestart(newAppURL: URL, tempRoot: URL) {
+        let targetAppPath = Bundle.main.bundleURL.path
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let scriptURL = tempRoot.appendingPathComponent("apply_update.sh")
+
+        let script = """
+        #!/bin/zsh
+        OLD_PID=\(currentPID)
+        TARGET_APP="\(targetAppPath)"
+        NEW_APP="\(newAppURL.path)"
+        TEMP_ROOT="\(tempRoot.path)"
+        BAK_APP="${TARGET_APP}.updating_bak"
+
+        for i in {1..50}; do
+          if ! kill -0 "$OLD_PID" 2>/dev/null; then
+            break
+          fi
+          sleep 0.15
+        done
+
+        rm -rf "$BAK_APP"
+        if mv "$TARGET_APP" "$BAK_APP" 2>/dev/null; then
+          if mv "$NEW_APP" "$TARGET_APP" 2>/dev/null; then
+            rm -rf "$BAK_APP"
+          else
+            mv "$BAK_APP" "$TARGET_APP" 2>/dev/null
+          fi
+        fi
+        /usr/bin/open "$TARGET_APP"
+        rm -rf "$TEMP_ROOT"
+        """
+
+        do {
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            proc.arguments = [scriptURL.path]
+            try proc.run()
+            NSApp.terminate(nil)
+        } catch {
+            promptNetworkFallback("启动更新安装程序失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Progress UI Helpers
+    private func showProgressSheet(title: String) {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 130),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 130))
+
+        let titleLbl = NSTextField(labelWithString: title)
+        titleLbl.font = NSFont.boldSystemFont(ofSize: 13.5)
+        titleLbl.frame = NSRect(x: 20, y: 90, width: 380, height: 22)
+        content.addSubview(titleLbl)
+
+        let bar = NSProgressIndicator(frame: NSRect(x: 20, y: 60, width: 380, height: 18))
+        bar.isIndeterminate = true
+        bar.minValue = 0
+        bar.maxValue = 100
+        bar.startAnimation(nil)
+        content.addSubview(bar)
+
+        let subLbl = NSTextField(labelWithString: "正在连接 GitHub...")
+        subLbl.font = NSFont.systemFont(ofSize: 12)
+        subLbl.textColor = .secondaryLabelColor
+        subLbl.frame = NSRect(x: 20, y: 34, width: 280, height: 18)
+        content.addSubview(subLbl)
+
+        let cancelBtn = NSButton(title: "取消", target: self, action: #selector(cancelDownload))
+        cancelBtn.bezelStyle = .rounded
+        cancelBtn.frame = NSRect(x: 320, y: 14, width: 82, height: 28)
+        content.addSubview(cancelBtn)
+
+        panel.contentView = content
+        progressPanel = panel
+        progressBar = bar
+        progressLabel = subLbl
+
+        if let win = hostWindow {
+            win.beginSheet(panel, completionHandler: nil)
+        } else {
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    @objc private func cancelDownload() {
+        downloadTask?.cancel()
+        downloadSession?.invalidateAndCancel()
+        closeProgressSheet()
+    }
+
+    private func closeProgressSheet() {
+        if let panel = progressPanel {
+            if let win = hostWindow {
+                win.endSheet(panel)
+            }
+            panel.orderOut(nil)
+        }
+        progressPanel = nil
+        progressBar = nil
+        progressLabel = nil
+    }
+
+    private func promptNetworkFallback(_ msg: String) {
+        let alert = NSAlert()
+        alert.messageText = "检查更新提示"
+        alert.informativeText = msg
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "打开 GitHub Releases 页面")
+        alert.addButton(withTitle: "关闭")
+        if let win = hostWindow {
+            alert.beginSheetModal(for: win) { resp in
+                if resp == .alertFirstButtonReturn {
+                    NSWorkspace.shared.open(Self.releasesPageURL)
+                }
+            }
+        } else if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(Self.releasesPageURL)
+        }
+    }
+
+    private func runAlert(_ alert: NSAlert) {
+        if let win = hostWindow {
+            alert.beginSheetModal(for: win, completionHandler: nil)
+        } else {
+            alert.runModal()
+        }
+    }
+}
 
 // MARK: - Drag-Aware WKWebView Subclass
 final class DropAwareWebView: WKWebView {
@@ -72,15 +552,41 @@ final class DropAwareWebView: WKWebView {
 final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     var window: NSWindow!
     var webView: DropAwareWebView!
+    private var recentSubmenu: NSMenu!
+    private let updater = GitHubUpdater()
     private var isWebReady = false
     private var pendingOpenURLs: [URL] = []
+    private var historyEntries: [[String: Any]] = []
+    private let maxUnpinnedHistory = 40
+
+    private lazy var supportDir: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = base.appendingPathComponent("DocCompare", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    private lazy var snapshotsDir: URL = {
+        let dir = supportDir.appendingPathComponent("snapshots", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    private var historyFileURL: URL {
+        return supportDir.appendingPathComponent("history.json")
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        loadHistoryFromDisk()
         setupMainMenu()
+        rebuildRecentMenu()
         setupMainWindow()
+        updater.hostWindow = window
+        updater.onUpdateDetected = { [weak self] info in
+            self?.notifyWebUpdateBadge(info.tagName)
+        }
         loadBundledWebUI()
 
-        // Also support passing 1 or 2 file paths when invoked directly via binary args
         let cliArgs = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-") }
         if !cliArgs.isEmpty {
             let urls = cliArgs.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
@@ -91,6 +597,17 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         }
 
         NSApp.activate(ignoringOtherApps: true)
+
+        // Non-blocking background check for new GitHub Releases after launch
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.updater.checkForUpdates(silent: true)
+        }
+    }
+
+    private func notifyWebUpdateBadge(_ tag: String) {
+        guard isWebReady else { return }
+        let safeTag = tag.replacingOccurrences(of: "'", with: "")
+        webView.evaluateJavaScript("window.NativeHost && window.NativeHost.notifyUpdateAvailable('\(safeTag)');", completionHandler: nil)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -113,6 +630,149 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
             deliverURLsToWeb(urls)
         } else {
             pendingOpenURLs.append(contentsOf: urls)
+        }
+    }
+
+    // MARK: - Persistent History Storage
+    private func snapshotFileURL(for id: String) -> URL {
+        let digest = SHA256.hash(data: Data(id.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return snapshotsDir.appendingPathComponent("\(hex).json")
+    }
+
+    private func sortHistory(_ list: [[String: Any]]) -> [[String: Any]] {
+        return list.sorted { a, b in
+            let pinA = (a["pinned"] as? Bool) ?? false
+            let pinB = (b["pinned"] as? Bool) ?? false
+            if pinA != pinB { return pinA && !pinB }
+            let tA = (a["updatedAt"] as? NSNumber)?.doubleValue ?? 0
+            let tB = (b["updatedAt"] as? NSNumber)?.doubleValue ?? 0
+            return tA > tB
+        }
+    }
+
+    private func loadHistoryFromDisk() {
+        guard FileManager.default.fileExists(atPath: historyFileURL.path),
+              let data = try? Data(contentsOf: historyFileURL),
+              let arr = try? JSONSerialization.jsonObject(with: data, options: []) as? [[String: Any]] else {
+            historyEntries = []
+            return
+        }
+        historyEntries = sortHistory(arr)
+    }
+
+    private func persistHistoryToDisk() {
+        historyEntries = sortHistory(historyEntries)
+        var unpinnedCount = 0
+        var kept: [[String: Any]] = []
+        var removedIds: [String] = []
+
+        for entry in historyEntries {
+            let pinned = (entry["pinned"] as? Bool) ?? false
+            if pinned {
+                kept.append(entry)
+            } else {
+                unpinnedCount += 1
+                if unpinnedCount <= maxUnpinnedHistory {
+                    kept.append(entry)
+                } else if let id = entry["id"] as? String {
+                    removedIds.append(id)
+                }
+            }
+        }
+        historyEntries = kept
+        for id in removedIds {
+            try? FileManager.default.removeItem(at: snapshotFileURL(for: id))
+        }
+
+        if let data = try? JSONSerialization.data(withJSONObject: historyEntries, options: [.prettyPrinted]) {
+            try? data.write(to: historyFileURL, options: .atomic)
+        }
+        rebuildRecentMenu()
+    }
+
+    private func pushHistoryListToWeb() {
+        guard isWebReady, let jsonStr = jsonLiteral(for: historyEntries) else { return }
+        webView.evaluateJavaScript("window.NativeHost && window.NativeHost.receiveHistoryList(\(jsonStr));", completionHandler: nil)
+    }
+
+    private func saveHistoryEntry(meta: [String: Any], snapshot: [String: Any]?) {
+        guard let id = meta["id"] as? String else { return }
+        if let idx = historyEntries.firstIndex(where: { ($0["id"] as? String) == id }) {
+            historyEntries[idx] = meta
+        } else {
+            historyEntries.insert(meta, at: 0)
+        }
+        if let snap = snapshot,
+           let snapData = try? JSONSerialization.data(withJSONObject: snap, options: []) {
+            try? snapData.write(to: snapshotFileURL(for: id), options: .atomic)
+        }
+        persistHistoryToDisk()
+        pushHistoryListToWeb()
+    }
+
+    private func togglePinHistory(id: String, pinned: Bool) {
+        guard let idx = historyEntries.firstIndex(where: { ($0["id"] as? String) == id }) else { return }
+        historyEntries[idx]["pinned"] = pinned
+        persistHistoryToDisk()
+        pushHistoryListToWeb()
+    }
+
+    private func deleteHistoryEntry(id: String) {
+        historyEntries.removeAll { ($0["id"] as? String) == id }
+        try? FileManager.default.removeItem(at: snapshotFileURL(for: id))
+        persistHistoryToDisk()
+        pushHistoryListToWeb()
+    }
+
+    private func clearHistory(keepPinned: Bool) {
+        let toRemove = historyEntries.filter { entry in
+            if keepPinned, (entry["pinned"] as? Bool) == true { return false }
+            return true
+        }
+        for entry in toRemove {
+            if let id = entry["id"] as? String {
+                try? FileManager.default.removeItem(at: snapshotFileURL(for: id))
+            }
+        }
+        if keepPinned {
+            historyEntries = historyEntries.filter { ($0["pinned"] as? Bool) == true }
+        } else {
+            historyEntries.removeAll()
+        }
+        persistHistoryToDisk()
+        pushHistoryListToWeb()
+    }
+
+    private func openHistoryById(_ id: String) {
+        let entry = historyEntries.first { ($0["id"] as? String) == id }
+        let leftPath = entry?["leftPath"] as? String
+        let rightPath = entry?["rightPath"] as? String
+
+        if let lp = leftPath, !lp.isEmpty,
+           let rp = rightPath, !rp.isEmpty,
+           FileManager.default.fileExists(atPath: lp),
+           FileManager.default.fileExists(atPath: rp) {
+            let urlA = URL(fileURLWithPath: lp)
+            let urlB = URL(fileURLWithPath: rp)
+            guard let itemA = encodeFileItem(url: urlA),
+                  let itemB = encodeFileItem(url: urlB),
+                  let jsonA = jsonLiteral(for: itemA),
+                  let jsonB = jsonLiteral(for: itemB) else { return }
+            webView.evaluateJavaScript("window.NativeHost.loadNativePair(\(jsonA), \(jsonB), false);", completionHandler: nil)
+            return
+        }
+
+        let snapURL = snapshotFileURL(for: id)
+        if FileManager.default.fileExists(atPath: snapURL.path),
+           let snapData = try? Data(contentsOf: snapURL),
+           let snapStr = String(data: snapData, encoding: .utf8) {
+            let metaJson = (entry != nil ? jsonLiteral(for: entry!) : nil) ?? "null"
+            let hadDiskPaths = (leftPath != nil && !(leftPath!.isEmpty)) || (rightPath != nil && !(rightPath!.isEmpty))
+            let noticeLiteral = hadDiskPaths ? "'原路径文件已被移动或重命名，已为你加载上次保存的历史快照数据。'" : "null"
+            webView.evaluateJavaScript("window.NativeHost.restoreHistorySnapshot(\(snapStr), \(metaJson), \(noticeLiteral));", completionHandler: nil)
+        } else {
+            presentError("无法打开该历史记录：原文件已被移动或删除。")
         }
     }
 
@@ -162,6 +822,10 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isWebReady = true
+        pushHistoryListToWeb()
+        if let rel = updater.cachedRelease {
+            notifyWebUpdateBadge(rel.tagName)
+        }
         if !pendingOpenURLs.isEmpty {
             let urls = pendingOpenURLs
             pendingOpenURLs.removeAll()
@@ -179,6 +843,7 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         let appMenu = NSMenu()
         appMenuItem.submenu = appMenu
         appMenu.addItem(withTitle: "关于 DocCompare", action: #selector(showAbout), keyEquivalent: "")
+        appMenu.addItem(withTitle: "检查更新...", action: #selector(menuCheckForUpdates), keyEquivalent: "u")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "隐藏 DocCompare", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -197,6 +862,16 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         pickLeftItem.keyEquivalentModifierMask = [.command, .option]
         let pickRightItem = fileMenu.addItem(withTitle: "打开右侧对比文件...", action: #selector(menuPickRight), keyEquivalent: "2")
         pickRightItem.keyEquivalentModifierMask = [.command, .option]
+
+        let recentMenuItem = NSMenuItem(title: "最近对比历史", action: nil, keyEquivalent: "")
+        recentSubmenu = NSMenu(title: "最近对比历史")
+        recentMenuItem.submenu = recentSubmenu
+        fileMenu.addItem(recentMenuItem)
+
+        let showHistoryItem = fileMenu.addItem(withTitle: "查看全部对比历史...", action: #selector(menuShowHistory), keyEquivalent: "h")
+        showHistoryItem.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(withTitle: "重新从磁盘加载当前文件", action: #selector(menuReloadFiles), keyEquivalent: "r")
+
         fileMenu.addItem(.separator())
         let swapItem = fileMenu.addItem(withTitle: "交换左右两侧文件", action: #selector(menuSwapSides), keyEquivalent: "s")
         swapItem.keyEquivalentModifierMask = [.command, .shift]
@@ -205,9 +880,11 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "导出 HTML 对比报告...", action: #selector(menuExportReport), keyEquivalent: "s")
         fileMenu.addItem(.separator())
+        let homeItem = fileMenu.addItem(withTitle: "返回首页", action: #selector(menuGoHome), keyEquivalent: "0")
+        homeItem.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
 
-        // 3. Edit Menu (essential for Cmd+C / Cmd+V / Cmd+A / Cmd+Z in WKWebView!)
+        // 3. Edit Menu
         let editMenuItem = NSMenuItem()
         mainMenu.addItem(editMenuItem)
         let editMenu = NSMenu(title: "编辑")
@@ -241,9 +918,11 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         viewMenu.addItem(withTitle: "上一处差异", action: #selector(menuPrevDiff), keyEquivalent: "[")
         viewMenu.addItem(withTitle: "下一处差异", action: #selector(menuNextDiff), keyEquivalent: "]")
         viewMenu.addItem(.separator())
-        viewMenu.addItem(withTitle: "放大界面", action: #selector(menuZoomIn), keyEquivalent: "+")
-        viewMenu.addItem(withTitle: "缩小界面", action: #selector(menuZoomOut), keyEquivalent: "-")
-        viewMenu.addItem(withTitle: "实际大小", action: #selector(menuZoomReset), keyEquivalent: "0")
+        viewMenu.addItem(withTitle: "放大对比内容", action: #selector(menuZoomIn), keyEquivalent: "=")
+        viewMenu.addItem(withTitle: "缩小对比内容", action: #selector(menuZoomOut), keyEquivalent: "-")
+        viewMenu.addItem(withTitle: "实际大小 (100%)", action: #selector(menuZoomReset), keyEquivalent: "0")
+        let fitWidthItem = viewMenu.addItem(withTitle: "一屏看全所有列 (适配页宽)", action: #selector(menuZoomFitWidth), keyEquivalent: "0")
+        fitWidthItem.keyEquivalentModifierMask = [.command, .option]
         let themeItem = viewMenu.addItem(withTitle: "切换浅色 / 深色主题", action: #selector(menuToggleTheme), keyEquivalent: "l")
         themeItem.keyEquivalentModifierMask = [.command, .shift]
 
@@ -259,15 +938,56 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         NSApp.windowsMenu = winMenu
     }
 
+    private func rebuildRecentMenu() {
+        guard let menu = recentSubmenu else { return }
+        menu.removeAllItems()
+        if historyEntries.isEmpty {
+            let empty = NSMenuItem(title: "暂无最近对比记录", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+            return
+        }
+
+        for entry in historyEntries.prefix(15) {
+            guard let id = entry["id"] as? String else { continue }
+            let leftName = (entry["leftName"] as? String) ?? "旧文件"
+            let rightName = (entry["rightName"] as? String) ?? "新文件"
+            let pinned = ((entry["pinned"] as? Bool) == true) ? "★ " : ""
+            let item = NSMenuItem(title: "\(pinned)\(leftName)  ⇄  \(rightName)", action: #selector(menuOpenRecentItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = id
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let clearItem = NSMenuItem(title: "清空未收藏历史记录", action: #selector(menuClearRecent), keyEquivalent: "")
+        clearItem.target = self
+        menu.addItem(clearItem)
+    }
+
     // MARK: - Menu Actions
     @objc private func showAbout() {
+        let ver = updater.currentVersion
         let alert = NSAlert()
-        alert.messageText = "DocCompare v1.0"
-        alert.informativeText = "多格式智能文档与多行表格对比软件\n支持 Excel (.xlsx/.csv/.tsv)、Word (.docx)、Markdown (.md)、JSON 及代码文本。\n100% 本地离线运行，数据不出本机。"
+        alert.messageText = "DocCompare v\(ver)"
+        alert.informativeText = "多格式智能文档与多行表格对比软件\n支持 Excel (.xlsx/.csv/.tsv)、Word (.docx)、Markdown (.md)、JSON 及代码文本。\n支持对比历史记忆、列宽无损缩放与 GitHub 自动更新。\n对比文档解析 100% 本地运行，数据不出本机。"
         alert.alertStyle = .informational
         alert.runModal()
     }
 
+    @objc private func menuCheckForUpdates() {
+        updater.checkForUpdates(silent: false)
+    }
+
+    @objc private func menuOpenRecentItem(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String {
+            openHistoryById(id)
+        }
+    }
+
+    @objc private func menuClearRecent() { clearHistory(keepPinned: true) }
+    @objc private func menuShowHistory() { sendMenuCmd("showHistory") }
+    @objc private func menuGoHome() { sendMenuCmd("goHome") }
+    @objc private func menuReloadFiles() { sendMenuCmd("reloadFiles") }
     @objc private func menuPickBoth() { presentOpenPanel(multiple: true, targetSide: nil) }
     @objc private func menuPickLeft() { presentOpenPanel(multiple: false, targetSide: "left") }
     @objc private func menuPickRight() { presentOpenPanel(multiple: false, targetSide: "right") }
@@ -283,10 +1003,10 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
     @objc private func menuPrevDiff() { sendMenuCmd("prevDiff") }
     @objc private func menuNextDiff() { sendMenuCmd("nextDiff") }
     @objc private func menuToggleTheme() { sendMenuCmd("toggleTheme") }
-
-    @objc private func menuZoomIn() { webView.pageZoom = min(2.5, webView.pageZoom + 0.1) }
-    @objc private func menuZoomOut() { webView.pageZoom = max(0.6, webView.pageZoom - 0.1) }
-    @objc private func menuZoomReset() { webView.pageZoom = 1.0 }
+    @objc private func menuZoomIn() { sendMenuCmd("zoomIn") }
+    @objc private func menuZoomOut() { sendMenuCmd("zoomOut") }
+    @objc private func menuZoomReset() { sendMenuCmd("zoomReset") }
+    @objc private func menuZoomFitWidth() { sendMenuCmd("zoomFitWidth") }
 
     private func sendMenuCmd(_ cmd: String) {
         webView.evaluateJavaScript("window.NativeHost && window.NativeHost.menuCommand('\(cmd)');", completionHandler: nil)
@@ -300,6 +1020,7 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         }
         return [
             "fileName": url.lastPathComponent,
+            "filePath": url.path,
             "base64": data.base64EncodedString()
         ]
     }
@@ -318,7 +1039,7 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
                   let itemB = encodeFileItem(url: urls[1]),
                   let jsonA = jsonLiteral(for: itemA),
                   let jsonB = jsonLiteral(for: itemB) else { return }
-            webView.evaluateJavaScript("window.NativeHost.loadNativePair(\(jsonA), \(jsonB));", completionHandler: nil)
+            webView.evaluateJavaScript("window.NativeHost.loadNativePair(\(jsonA), \(jsonB), false);", completionHandler: nil)
         } else if let first = urls.first, let item = encodeFileItem(url: first), let jsonItem = jsonLiteral(for: item) {
             if let side = forcedSide {
                 webView.evaluateJavaScript("window.NativeHost.loadNativeItem('\(side)', \(jsonItem));", completionHandler: nil)
@@ -411,6 +1132,43 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
             let fileName = (body["fileName"] as? String) ?? "对比报告.html"
             let content = (body["content"] as? String) ?? ""
             presentSaveReportPanel(defaultName: fileName, htmlContent: content)
+        case "requestHistoryList":
+            pushHistoryListToWeb()
+        case "saveHistoryEntry":
+            if let meta = body["meta"] as? [String: Any] {
+                let snap = body["snapshot"] as? [String: Any]
+                saveHistoryEntry(meta: meta, snapshot: snap)
+            }
+        case "togglePinHistory":
+            if let id = body["id"] as? String {
+                let pinned = (body["pinned"] as? Bool) ?? false
+                togglePinHistory(id: id, pinned: pinned)
+            }
+        case "deleteHistoryEntry":
+            if let id = body["id"] as? String {
+                deleteHistoryEntry(id: id)
+            }
+        case "clearHistory":
+            let keepPinned = (body["keepPinned"] as? Bool) ?? true
+            clearHistory(keepPinned: keepPinned)
+        case "openHistoryEntry":
+            if let id = body["id"] as? String {
+                openHistoryById(id)
+            }
+        case "reloadPaths":
+            if let lp = body["leftPath"] as? String,
+               let rp = body["rightPath"] as? String {
+                let urlA = URL(fileURLWithPath: lp)
+                let urlB = URL(fileURLWithPath: rp)
+                if let itemA = encodeFileItem(url: urlA),
+                   let itemB = encodeFileItem(url: urlB),
+                   let jsonA = jsonLiteral(for: itemA),
+                   let jsonB = jsonLiteral(for: itemB) {
+                    webView.evaluateJavaScript("window.NativeHost.loadNativePair(\(jsonA), \(jsonB), true);", completionHandler: nil)
+                }
+            }
+        case "showUpdatePrompt":
+            updater.presentCachedOrCheck()
         default:
             break
         }
