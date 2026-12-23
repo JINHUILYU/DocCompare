@@ -32,6 +32,7 @@
     zoomLevel: 1.0,
     isFitWidthActive: false,
     lastTableNaturalWidth: 0,
+    showMinimap: true,
   };
 
   // DOM References
@@ -109,6 +110,8 @@
     zoomSelect: document.getElementById('zoomSelect'),
     zoomFitBtn: document.getElementById('zoomFitBtn'),
     updateAvailableBtn: document.getElementById('updateAvailableBtn'),
+    minimapToggle: document.getElementById('minimapToggle'),
+    minimapChip: document.getElementById('minimapChip'),
   };
 
   function escapeHtml(str) {
@@ -385,6 +388,8 @@
 
     if (resolveComparisonMode() === 'table' && state.layout === 'split') {
       syncSplitTableRowHeights();
+    } else if (global.DiffMinimap) {
+      global.DiffMinimap.scheduleRedraw();
     }
   }
 
@@ -478,6 +483,8 @@
     syncZoomSelectLabel(state.zoomLevel);
     if (state.layout === 'split') {
       syncSplitTableRowHeights();
+    } else if (global.DiffMinimap) {
+      global.DiffMinimap.scheduleRedraw();
     }
   }
 
@@ -678,6 +685,9 @@
         leftRows[i].style.height = h;
         rightRows[i].style.height = h;
       }
+      if (global.DiffMinimap) {
+        global.DiffMinimap.scheduleRedraw();
+      }
     });
   }
 
@@ -699,6 +709,7 @@
         });
         syncExplicitTableTotalWidths();
         if (state.layout === 'split') syncSplitTableRowHeights();
+        else if (global.DiffMinimap) global.DiffMinimap.scheduleRedraw();
       });
 
       handle.addEventListener('mousedown', (e) => {
@@ -731,6 +742,7 @@
           window.removeEventListener('mousemove', onMove);
           window.removeEventListener('mouseup', onUp);
           if (state.layout === 'split') syncSplitTableRowHeights();
+          else if (global.DiffMinimap) global.DiffMinimap.scheduleRedraw();
         }
 
         window.addEventListener('mousemove', onMove);
@@ -1115,6 +1127,7 @@
         state.expandedHunks.add(h);
         renderTextLineView(textDiff);
         collectDiffAnchors(false);
+        if (global.DiffMinimap) global.DiffMinimap.refresh(el.diffRenderRoot, textDiff);
       });
     });
   }
@@ -1248,6 +1261,9 @@
     if (matches[0]) {
       matches[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
+    if (global.DiffMinimap) {
+      global.DiffMinimap.setActiveFocusAnchor(targetId);
+    }
     updateDiffNavUI();
   }
 
@@ -1327,6 +1343,11 @@
     }
 
     collectDiffAnchors(true);
+    if (global.DiffMinimap) {
+      const firstAnchor = state.diffAnchors[0] ? state.diffAnchors[0].id : null;
+      global.DiffMinimap.setActiveFocusAnchor(firstAnchor);
+      global.DiffMinimap.refresh(el.diffRenderRoot, state.currentResult);
+    }
 
     if (shouldRecordHistory && global.HistoryStore && state.currentResult) {
       global.HistoryStore.recordComparison(state.leftDoc, state.rightDoc, state.currentResult, {
@@ -1535,6 +1556,7 @@
     el.diffRenderRoot.classList.add('hidden');
     el.outlineSidebar.classList.add('hidden');
     el.sheetsBar.classList.add('hidden');
+    if (global.DiffMinimap) global.DiffMinimap.hide();
     el.welcomeState.classList.remove('hidden');
     refreshHistoryViews();
   }
@@ -1815,6 +1837,21 @@ html, body { overflow: auto !important; height: auto !important; }
           el.appShell.classList.toggle('wrap-disabled', !state.wordWrap);
           if (resolveComparisonMode() === 'table' && state.layout === 'split') {
             syncSplitTableRowHeights();
+          } else if (global.DiffMinimap) {
+            global.DiffMinimap.scheduleRedraw();
+          }
+          return;
+        }
+        if (prop === 'showMinimap') {
+          if (global.DiffMinimap) {
+            global.DiffMinimap.setEnabled(
+              state.showMinimap,
+              el.diffRenderRoot,
+              !el.diffRenderRoot.classList.contains('hidden') ? state.currentResult : null
+            );
+          }
+          if (state.isFitWidthActive && resolveComparisonMode() === 'table') {
+            fitColumnsExactlyToViewport();
           }
           return;
         }
@@ -1827,6 +1864,7 @@ html, body { overflow: auto !important; height: auto !important; }
     bindChipToggle(el.hideSameColsToggle, el.hideSameColsChip, 'hideSameCols', false);
     bindChipToggle(el.ignoreWsToggle, el.ignoreWsChip, 'ignoreWhitespace', true);
     bindChipToggle(el.prettyJsonToggle, el.prettyJsonChip, 'prettyJson', false);
+    bindChipToggle(el.minimapToggle, el.minimapChip, 'showMinimap', false);
     bindChipToggle(el.headerRowToggle, el.headerRowChip, 'hasHeader', true);
 
     el.keyColSelect.addEventListener('change', () => {
@@ -1938,6 +1976,8 @@ html, body { overflow: auto !important; height: auto !important; }
         fitColumnsExactlyToViewport();
       } else if (resolveComparisonMode() === 'table' && state.layout === 'split') {
         syncSplitTableRowHeights();
+      } else if (global.DiffMinimap) {
+        global.DiffMinimap.scheduleRedraw();
       }
     });
 
@@ -1946,6 +1986,7 @@ html, body { overflow: auto !important; height: auto !important; }
       const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
       document.documentElement.setAttribute('data-theme', isDark ? 'light' : 'dark');
       el.themeToggleBtn.textContent = isDark ? '☾' : '☀';
+      if (global.DiffMinimap) global.DiffMinimap.scheduleRedraw();
     });
 
     // Export HTML Report
@@ -2257,6 +2298,10 @@ html, body { overflow: auto !important; height: auto !important; }
           break;
         case 'zoomFitWidth':
           toggleFitTableWidth();
+          break;
+        case 'toggleMinimap':
+          el.minimapToggle.checked = !el.minimapToggle.checked;
+          el.minimapToggle.dispatchEvent(new Event('change'));
           break;
       }
     },

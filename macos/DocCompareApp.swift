@@ -914,6 +914,8 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         diffOnlyItem.keyEquivalentModifierMask = [.command, .option]
         let hideColsItem = viewMenu.addItem(withTitle: "切换隐藏无差异列", action: #selector(menuToggleHideSameCols), keyEquivalent: "k")
         hideColsItem.keyEquivalentModifierMask = [.command, .option]
+        let minimapItem = viewMenu.addItem(withTitle: "切换全景缩略图小窗口", action: #selector(menuToggleMinimap), keyEquivalent: "m")
+        minimapItem.keyEquivalentModifierMask = [.command, .option]
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "上一处差异", action: #selector(menuPrevDiff), keyEquivalent: "[")
         viewMenu.addItem(withTitle: "下一处差异", action: #selector(menuNextDiff), keyEquivalent: "]")
@@ -1000,6 +1002,7 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
     @objc private func menuToggleWrap() { sendMenuCmd("toggleWrap") }
     @objc private func menuToggleOnlyDiff() { sendMenuCmd("toggleOnlyDiff") }
     @objc private func menuToggleHideSameCols() { sendMenuCmd("toggleHideSameCols") }
+    @objc private func menuToggleMinimap() { sendMenuCmd("toggleMinimap") }
     @objc private func menuPrevDiff() { sendMenuCmd("prevDiff") }
     @objc private func menuNextDiff() { sendMenuCmd("nextDiff") }
     @objc private func menuToggleTheme() { sendMenuCmd("toggleTheme") }

@@ -92,6 +92,11 @@
           <input type="checkbox" id="prettyJsonToggle" checked />
           <span>格式化 JSON</span>
         </label>
+
+        <label class="toggle-chip checked" id="minimapChip" title="显示或隐藏右侧全景变更缩略图小窗口 (⌥⌘M)">
+          <input type="checkbox" id="minimapToggle" checked />
+          <span>缩略图</span>
+        </label>
       </div>
 
       <!-- Table Specific Controls -->
@@ -211,6 +216,20 @@
         <!-- Rendered Diff Output Container -->
         <div id="diffRenderRoot" class="hidden" style="flex:1;min-height:0;display:flex;flex-direction:column;"></div>
       </section>
+
+      <!-- Right Panorama Minimap / Overview Navigator (VS Code + Beyond Compare style) -->
+      <aside class="diff-minimap hidden" id="diffMinimap" aria-label="全景变更缩略图导航">
+        <div class="minimap-header" title="左栏：基准文件(删/改) | 右栏：对比文件(增/改) | 右侧竖条：变更标记">
+          <span>左</span>
+          <span>右</span>
+        </div>
+        <div class="minimap-track" id="minimapTrack">
+          <canvas id="minimapCanvas"></canvas>
+          <div class="minimap-hover-line hidden" id="minimapHoverLine"></div>
+          <div class="minimap-lens" id="minimapLens"></div>
+        </div>
+        <div class="minimap-tooltip hidden" id="minimapTooltip"></div>
+      </aside>
     </main>
   </div>
 
@@ -275,6 +294,7 @@
   <script src="js/parsers.js"></script>
   <script src="js/diff-engine.js"></script>
   <script src="js/history-store.js"></script>
+  <script src="js/minimap.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>
