@@ -33,6 +33,7 @@
     isFitWidthActive: false,
     lastTableNaturalWidth: 0,
     showMinimap: true,
+    sheetColConfigs: new Map(), // sheetIdx -> { order: number[], hidden: Set<number> }
   };
 
   // DOM References
@@ -112,6 +113,14 @@
     updateAvailableBtn: document.getElementById('updateAvailableBtn'),
     minimapToggle: document.getElementById('minimapToggle'),
     minimapChip: document.getElementById('minimapChip'),
+    colManagerAnchor: document.getElementById('colManagerAnchor'),
+    colManagerBtn: document.getElementById('colManagerBtn'),
+    colManagerCount: document.getElementById('colManagerCount'),
+    colManagerPopover: document.getElementById('colManagerPopover'),
+    colManagerList: document.getElementById('colManagerList'),
+    colShowAllBtn: document.getElementById('colShowAllBtn'),
+    colResetOrderBtn: document.getElementById('colResetOrderBtn'),
+    colContextMenu: document.getElementById('colContextMenu'),
   };
 
   function escapeHtml(str) {
@@ -203,6 +212,7 @@
       updateSlotUI(side, parsed);
       state.activeSheetIndex = 0;
       state.customColWidths.clear();
+      state.sheetColConfigs.clear();
       state.keyColValue = 'auto';
       state.expandedHunks.clear();
       if (state.leftDoc && state.rightDoc) {
@@ -222,6 +232,7 @@
       updateSlotUI('right', docB);
       state.activeSheetIndex = 0;
       state.customColWidths.clear();
+      state.sheetColConfigs.clear();
       state.keyColValue = 'auto';
       state.expandedHunks.clear();
       recomputeAndRender(true, true);
@@ -751,10 +762,426 @@
     });
   }
 
+  // =========================================================
+  // View-Only Column Visibility & Drag-to-Reorder Management
+  // (Strictly in-memory display transform — NEVER modifies source files)
+  // =========================================================
+  function getActiveSheetColConfig(tableDiff) {
+    const total = tableDiff && tableDiff.columns ? tableDiff.columns.length : 0;
+    const sheetIdx = state.activeSheetIndex;
+    let cfg = state.sheetColConfigs.get(sheetIdx);
+    if (!cfg) {
+      cfg = {
+        order: Array.from({ length: total }, (_, i) => i),
+        hidden: new Set(),
+      };
+      state.sheetColConfigs.set(sheetIdx, cfg);
+      return cfg;
+    }
+
+    // Reconcile order array if column count changed (e.g. toggling hasHeader)
+    const validOrder = cfg.order.filter((k) => Number.isInteger(k) && k >= 0 && k < total);
+    const seen = new Set(validOrder);
+    for (let i = 0; i < total; i++) {
+      if (!seen.has(i)) validOrder.push(i);
+    }
+    cfg.order = validOrder;
+    for (const h of Array.from(cfg.hidden)) {
+      if (h < 0 || h >= total) cfg.hidden.delete(h);
+    }
+    return cfg;
+  }
+
+  function isDefaultColOrder(order) {
+    for (let i = 0; i < order.length; i++) {
+      if (order[i] !== i) return false;
+    }
+    return true;
+  }
+
+  function serializeSheetColConfigs() {
+    const obj = {};
+    state.sheetColConfigs.forEach((cfg, sheetIdx) => {
+      if (cfg.hidden.size > 0 || !isDefaultColOrder(cfg.order)) {
+        obj[sheetIdx] = {
+          order: cfg.order.slice(),
+          hidden: Array.from(cfg.hidden),
+        };
+      }
+    });
+    return obj;
+  }
+
+  function hydrateSheetColConfigs(rawObj) {
+    state.sheetColConfigs.clear();
+    if (!rawObj || typeof rawObj !== 'object') return;
+    for (const key of Object.keys(rawObj)) {
+      const idx = parseInt(key, 10);
+      const item = rawObj[key];
+      if (!Number.isFinite(idx) || !item) continue;
+      state.sheetColConfigs.set(idx, {
+        order: Array.isArray(item.order) ? item.order.slice() : [],
+        hidden: new Set(Array.isArray(item.hidden) ? item.hidden : []),
+      });
+    }
+  }
+
+  function persistCurrentViewPrefsToHistory() {
+    if (global.HistoryStore && state.leftDoc && state.rightDoc && state.currentResult) {
+      global.HistoryStore.recordComparison(state.leftDoc, state.rightDoc, state.currentResult, {
+        layout: state.layout,
+        docView: state.docView,
+        zoom: state.zoomLevel,
+        colConfigs: serializeSheetColConfigs(),
+      });
+    }
+  }
+
+  function applyColViewChange() {
+    closeColContextMenu();
+    recomputeAndRender(false, false);
+    if (!el.colManagerPopover.classList.contains('hidden') && state.currentResult && state.currentResult.mode === 'table') {
+      renderColManagerPopoverList(state.currentResult);
+    }
+    persistCurrentViewPrefsToHistory();
+  }
+
+  function setColumnManualHidden(colKey, hide) {
+    if (!state.currentResult || state.currentResult.mode !== 'table') return;
+    const cfg = getActiveSheetColConfig(state.currentResult);
+    if (hide) cfg.hidden.add(colKey);
+    else cfg.hidden.delete(colKey);
+    applyColViewChange();
+  }
+
+  function keepOnlyColumnAndDiffs(colKey) {
+    if (!state.currentResult || state.currentResult.mode !== 'table') return;
+    const cfg = getActiveSheetColConfig(state.currentResult);
+    cfg.hidden.clear();
+    state.currentResult.columns.forEach((c) => {
+      if (c.colKey !== colKey && !c.hasDiff) {
+        cfg.hidden.add(c.colKey);
+      }
+    });
+    applyColViewChange();
+  }
+
+  function resetSheetColumns(resetHidden, resetOrder) {
+    if (!state.currentResult || state.currentResult.mode !== 'table') return;
+    const cfg = getActiveSheetColConfig(state.currentResult);
+    if (resetHidden) cfg.hidden.clear();
+    if (resetOrder) {
+      cfg.order = Array.from({ length: state.currentResult.columns.length }, (_, i) => i);
+    }
+    applyColViewChange();
+  }
+
+  function reorderColumnToTarget(dragColKey, targetColKey, insertAfter) {
+    if (!state.currentResult || state.currentResult.mode !== 'table') return;
+    if (dragColKey === targetColKey) return;
+    const cfg = getActiveSheetColConfig(state.currentResult);
+    const nextOrder = cfg.order.filter((k) => k !== dragColKey);
+    const targetPos = nextOrder.indexOf(targetColKey);
+    if (targetPos === -1) return;
+    nextOrder.splice(insertAfter ? targetPos + 1 : targetPos, 0, dragColKey);
+    cfg.order = nextOrder;
+    applyColViewChange();
+  }
+
+  function moveVisibleColumnStep(colKey, mode, visibleCols) {
+    if (!state.currentResult || state.currentResult.mode !== 'table') return;
+    const cfg = getActiveSheetColConfig(state.currentResult);
+    if (mode === 'first') {
+      cfg.order = [colKey].concat(cfg.order.filter((k) => k !== colKey));
+      applyColViewChange();
+      return;
+    }
+    if (mode === 'last') {
+      cfg.order = cfg.order.filter((k) => k !== colKey).concat([colKey]);
+      applyColViewChange();
+      return;
+    }
+    const visKeys = visibleCols.map((c) => c.colKey);
+    const curVisIdx = visKeys.indexOf(colKey);
+    if (curVisIdx === -1) return;
+    if (mode === 'left' && curVisIdx > 0) {
+      reorderColumnToTarget(colKey, visKeys[curVisIdx - 1], false);
+    } else if (mode === 'right' && curVisIdx < visKeys.length - 1) {
+      reorderColumnToTarget(colKey, visKeys[curVisIdx + 1], true);
+    }
+  }
+
+  function moveColumnInManagerOrder(colKey, delta) {
+    if (!state.currentResult || state.currentResult.mode !== 'table') return;
+    const cfg = getActiveSheetColConfig(state.currentResult);
+    const pos = cfg.order.indexOf(colKey);
+    const targetPos = pos + delta;
+    if (pos < 0 || targetPos < 0 || targetPos >= cfg.order.length) return;
+    const copy = cfg.order.slice();
+    const tmp = copy[pos];
+    copy[pos] = copy[targetPos];
+    copy[targetPos] = tmp;
+    cfg.order = copy;
+    applyColViewChange();
+  }
+
+  function updateColManagerButtonBadge(tableDiff, visibleCount) {
+    const total = tableDiff.columns.length;
+    const cfg = getActiveSheetColConfig(tableDiff);
+    const isCustom = cfg.hidden.size > 0 || !isDefaultColOrder(cfg.order);
+    el.colManagerCount.textContent = `(${visibleCount}/${total})`;
+    el.colManagerBtn.classList.toggle('customized', isCustom);
+  }
+
+  function renderColManagerPopoverList(tableDiff) {
+    if (!tableDiff || !el.colManagerList) return;
+    const cfg = getActiveSheetColConfig(tableDiff);
+    const total = cfg.order.length;
+
+    let html = '';
+    cfg.order.forEach((colKey, idx) => {
+      const col = tableDiff.columns[colKey];
+      if (!col) return;
+      const isHidden = cfg.hidden.has(colKey);
+      const dot = col.hasDiff ? '<span class="col-diff-dot" title="该列存在差异"></span>' : '';
+      html += `<div class="col-manager-row ${isHidden ? 'is-hidden-col' : ''}" data-mgr-col="${colKey}">
+        <label class="col-mgr-check" title="${escapeHtml(col.title)}">
+          <input type="checkbox" data-mgr-toggle="${colKey}" ${isHidden ? '' : 'checked'} />
+          <span class="col-letter">${col.letter}</span>
+          ${dot}
+          <span class="col-mgr-label">${escapeHtml(col.title)}</span>
+        </label>
+        <div class="col-mgr-move-btns">
+          <button type="button" class="col-mgr-move-btn" data-mgr-up="${colKey}" ${idx === 0 ? 'disabled' : ''} title="向前移动一列">↑</button>
+          <button type="button" class="col-mgr-move-btn" data-mgr-down="${colKey}" ${idx === total - 1 ? 'disabled' : ''} title="向后移动一列">↓</button>
+        </div>
+      </div>`;
+    });
+
+    el.colManagerList.innerHTML = html;
+
+    el.colManagerList.querySelectorAll('[data-mgr-toggle]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const k = parseInt(cb.getAttribute('data-mgr-toggle'), 10);
+        setColumnManualHidden(k, !cb.checked);
+      });
+    });
+
+    el.colManagerList.querySelectorAll('[data-mgr-up]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const k = parseInt(btn.getAttribute('data-mgr-up'), 10);
+        moveColumnInManagerOrder(k, -1);
+      });
+    });
+
+    el.colManagerList.querySelectorAll('[data-mgr-down]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const k = parseInt(btn.getAttribute('data-mgr-down'), 10);
+        moveColumnInManagerOrder(k, 1);
+      });
+    });
+  }
+
+  function closeColContextMenu() {
+    if (el.colContextMenu) {
+      el.colContextMenu.classList.add('hidden');
+      el.colContextMenu.innerHTML = '';
+    }
+  }
+
+  function openColContextMenu(clientX, clientY, col, tableDiff, visibleCols) {
+    if (!el.colContextMenu) return;
+    const cfg = getActiveSheetColConfig(tableDiff);
+    const visKeys = visibleCols.map((c) => c.colKey);
+    const visIdx = visKeys.indexOf(col.colKey);
+    const hasCustom = cfg.hidden.size > 0 || !isDefaultColOrder(cfg.order);
+    const shortTitle = col.title.length > 14 ? col.title.slice(0, 14) + '…' : col.title;
+
+    el.colContextMenu.innerHTML = `
+      <button type="button" class="col-ctx-item" data-ctx-act="hide">
+        <span>隐藏列 [${col.letter}] ${escapeHtml(shortTitle)}</span>
+      </button>
+      <button type="button" class="col-ctx-item" data-ctx-act="onlyThisAndDiff">
+        <span>仅保留此列与差异列</span>
+      </button>
+      <div class="col-ctx-sep"></div>
+      <button type="button" class="col-ctx-item" data-ctx-act="moveLeft" ${visIdx <= 0 ? 'disabled' : ''}>
+        <span>← 向左移动一列</span>
+      </button>
+      <button type="button" class="col-ctx-item" data-ctx-act="moveRight" ${visIdx < 0 || visIdx >= visKeys.length - 1 ? 'disabled' : ''}>
+        <span>→ 向右移动一列</span>
+      </button>
+      <button type="button" class="col-ctx-item" data-ctx-act="moveFirst" ${visIdx <= 0 ? 'disabled' : ''}>
+        <span>⇤ 移至最左侧</span>
+      </button>
+      <button type="button" class="col-ctx-item" data-ctx-act="moveLast" ${visIdx < 0 || visIdx >= visKeys.length - 1 ? 'disabled' : ''}>
+        <span>⇥ 移至最右侧</span>
+      </button>
+      <div class="col-ctx-sep"></div>
+      <button type="button" class="col-ctx-item" data-ctx-act="resetAll" ${hasCustom ? '' : 'disabled'}>
+        <span>↺ 显示全部列并重置顺序</span>
+      </button>
+    `;
+
+    el.colContextMenu.classList.remove('hidden');
+    const menuW = el.colContextMenu.offsetWidth || 210;
+    const menuH = el.colContextMenu.offsetHeight || 230;
+    const left = Math.max(6, Math.min(window.innerWidth - menuW - 6, clientX));
+    const top = Math.max(6, Math.min(window.innerHeight - menuH - 6, clientY));
+    el.colContextMenu.style.left = `${left}px`;
+    el.colContextMenu.style.top = `${top}px`;
+
+    el.colContextMenu.querySelectorAll('[data-ctx-act]').forEach((item) => {
+      item.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const act = item.getAttribute('data-ctx-act');
+        if (act === 'hide') setColumnManualHidden(col.colKey, true);
+        else if (act === 'onlyThisAndDiff') keepOnlyColumnAndDiffs(col.colKey);
+        else if (act === 'moveLeft') moveVisibleColumnStep(col.colKey, 'left', visibleCols);
+        else if (act === 'moveRight') moveVisibleColumnStep(col.colKey, 'right', visibleCols);
+        else if (act === 'moveFirst') moveVisibleColumnStep(col.colKey, 'first', visibleCols);
+        else if (act === 'moveLast') moveVisibleColumnStep(col.colKey, 'last', visibleCols);
+        else if (act === 'resetAll') resetSheetColumns(true, true);
+      });
+    });
+  }
+
+  function bindColumnHeaderInteractions(rootContainer, tableDiff, visibleCols) {
+    // 1. Quick hide '✕' button on column header
+    rootContainer.querySelectorAll('.col-hide-btn').forEach((btn) => {
+      btn.addEventListener('mousedown', (e) => e.stopPropagation());
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const colKey = parseInt(btn.getAttribute('data-hide-col'), 10);
+        setColumnManualHidden(colKey, true);
+      });
+    });
+
+    // 2. Right-click context menu & Mouse drag-to-reorder on column headers
+    const colMap = new Map(visibleCols.map((c) => [c.colKey, c]));
+
+    rootContainer.querySelectorAll('th.draggable-col-th').forEach((th) => {
+      const colKey = parseInt(th.getAttribute('data-th-col-key'), 10);
+      const colObj = colMap.get(colKey);
+      if (!colObj) return;
+
+      th.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openColContextMenu(e.clientX, e.clientY, colObj, tableDiff, visibleCols);
+      });
+
+      th.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        if (e.target.closest('.col-resizer') || e.target.closest('.col-hide-btn')) return;
+        closeColContextMenu();
+
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const ownerTable = th.closest('table.diff-grid');
+        const scrollPane = th.closest('.table-split-pane, .table-unified-scroll');
+        let dragging = false;
+        let ghostEl = null;
+        let dropTargetKey = null;
+        let dropInsertAfter = false;
+
+        function clearIndicators() {
+          rootContainer.querySelectorAll('th.drop-before, th.drop-after').forEach((n) => {
+            n.classList.remove('drop-before', 'drop-after');
+          });
+        }
+
+        function onMove(ev) {
+          if (!dragging) {
+            if (Math.abs(ev.clientX - startX) < 6 && Math.abs(ev.clientY - startY) < 6) return;
+            dragging = true;
+            rootContainer.querySelectorAll(`th[data-th-col-key="${colKey}"]`).forEach((n) => {
+              n.classList.add('col-dragging-source');
+            });
+            ghostEl = document.createElement('div');
+            ghostEl.className = 'col-drag-ghost';
+            ghostEl.innerHTML = `<span class="col-letter">${colObj.letter}</span><span>${escapeHtml(colObj.title)}</span>`;
+            document.body.appendChild(ghostEl);
+          }
+
+          ghostEl.style.left = `${ev.clientX + 12}px`;
+          ghostEl.style.top = `${ev.clientY + 12}px`;
+
+          // Auto-scroll horizontally when dragging near left/right edge of table pane
+          if (scrollPane) {
+            const pRect = scrollPane.getBoundingClientRect();
+            if (ev.clientX < pRect.left + 42) {
+              scrollPane.scrollLeft -= 14;
+            } else if (ev.clientX > pRect.right - 42) {
+              scrollPane.scrollLeft += 14;
+            }
+          }
+
+          clearIndicators();
+          dropTargetKey = null;
+
+          if (!ownerTable) return;
+          const siblingThs = Array.from(ownerTable.querySelectorAll('th.draggable-col-th'));
+          let bestTh = null;
+          let bestDist = Infinity;
+
+          for (const candidate of siblingThs) {
+            const r = candidate.getBoundingClientRect();
+            if (ev.clientX >= r.left && ev.clientX <= r.right) {
+              bestTh = candidate;
+              break;
+            }
+            const center = (r.left + r.right) / 2;
+            const dist = Math.abs(ev.clientX - center);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestTh = candidate;
+            }
+          }
+
+          if (bestTh) {
+            const tKey = parseInt(bestTh.getAttribute('data-th-col-key'), 10);
+            if (tKey !== colKey) {
+              const r = bestTh.getBoundingClientRect();
+              dropTargetKey = tKey;
+              dropInsertAfter = ev.clientX > (r.left + r.right) / 2;
+              const cls = dropInsertAfter ? 'drop-after' : 'drop-before';
+              rootContainer.querySelectorAll(`th[data-th-col-key="${tKey}"]`).forEach((n) => {
+                n.classList.add(cls);
+              });
+            }
+          }
+        }
+
+        function onUp() {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          clearIndicators();
+          rootContainer.querySelectorAll('.col-dragging-source').forEach((n) => {
+            n.classList.remove('col-dragging-source');
+          });
+          if (ghostEl) {
+            ghostEl.remove();
+            ghostEl = null;
+          }
+          if (dragging && dropTargetKey != null && dropTargetKey !== colKey) {
+            reorderColumnToTarget(colKey, dropTargetKey, dropInsertAfter);
+          }
+        }
+
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      });
+    });
+  }
+
   /**
    * Build HTML table string for either unified or single side of split table.
    */
-  function buildTableHtml(tableDiff, visibleCols, widthsMap, modeSide, query) {
+  function buildTableHtml(tableDiff, visibleCols, widthsMap, modeSide, query, allowColOps) {
     const z = state.zoomLevel || 1;
     const rowNumWidth = modeSide === 'unified' ? 78 : 52;
     const scaledRowNumW = Math.max(20, Math.floor(rowNumWidth * z));
@@ -777,12 +1204,22 @@
           : col.status === 'right-only'
           ? '<span class="slot-tag right" style="font-size:10px;padding:0 4px;">新列</span>'
           : '';
-      thead += `<th title="${escapeHtml(col.title)} (拖拽右边缘可调宽，双击重置)">
+      const dragCls = allowColOps ? 'class="draggable-col-th"' : '';
+      const thKeyAttr = allowColOps ? `data-th-col-key="${col.colKey}"` : '';
+      const tipSuffix = allowColOps
+        ? '（按住左右拖动可移动列，右键更多操作，拖右边缘调宽；不修改源文件）'
+        : '';
+      const hideBtnHtml = allowColOps
+        ? `<button type="button" class="col-hide-btn" data-hide-col="${col.colKey}" title="隐藏此列（不修改源文件）">✕</button>`
+        : '';
+
+      thead += `<th ${dragCls} ${thKeyAttr} title="${escapeHtml(col.title)}${tipSuffix}">
         <div class="th-inner">
           <span class="col-letter">${col.letter}</span>
           ${dot}
           ${statusBadge}
           <span class="col-title">${escapeHtml(col.title)}</span>
+          ${hideBtnHtml}
         </div>
         <div class="col-resizer" data-col-key="${col.colKey}"></div>
       </th>`;
@@ -888,14 +1325,46 @@
 
   function renderTableView(tableDiff) {
     const allCols = tableDiff.columns;
-    const keyIdx = parseKeyColOption();
-    const anchorColIdx = typeof keyIdx === 'number' ? keyIdx : 0;
+    const cfg = getActiveSheetColConfig(tableDiff);
+    const orderedCols = cfg.order.map((k) => allCols[k]).filter(Boolean);
 
-    let visibleCols = allCols;
-    let hiddenColCount = 0;
-    if (state.hideSameCols) {
-      visibleCols = allCols.filter((c, idx) => c.hasDiff || idx === anchorColIdx);
-      hiddenColCount = allCols.length - visibleCols.length;
+    // 1. Apply user manual hidden columns first
+    let visibleCols = orderedCols.filter((c) => !cfg.hidden.has(c.colKey));
+    const manualHiddenCount = orderedCols.length - visibleCols.length;
+
+    // 2. Apply "hide unchanged columns" filter if checked
+    let autoSameHiddenCount = 0;
+    if (state.hideSameCols && visibleCols.length > 0) {
+      const keyIdx = parseKeyColOption();
+      const preferredAnchorKey =
+        typeof keyIdx === 'number' && !cfg.hidden.has(keyIdx)
+          ? keyIdx
+          : visibleCols[0].colKey;
+      const beforeLen = visibleCols.length;
+      visibleCols = visibleCols.filter((c) => c.hasDiff || c.colKey === preferredAnchorKey);
+      autoSameHiddenCount = beforeLen - visibleCols.length;
+    }
+
+    updateColManagerButtonBadge(tableDiff, visibleCols.length);
+
+    const notes = [];
+    if (manualHiddenCount > 0) notes.push(`手动隐藏 ${manualHiddenCount} 列`);
+    if (autoSameHiddenCount > 0) notes.push(`隐藏无差异 ${autoSameHiddenCount} 列`);
+    if (!isDefaultColOrder(cfg.order)) notes.push('已调整列序');
+    renderStatsPills(tableDiff.stats, notes.join(' · '));
+    renderOutline(null);
+
+    if (visibleCols.length === 0) {
+      state.lastTableNaturalWidth = 0;
+      el.diffRenderRoot.innerHTML = `<div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:var(--text-muted);">
+        <div>当前工作表的所有列均已被隐藏（源文件未做任何修改）</div>
+        <button type="button" class="btn btn-primary" id="emptyShowAllColsBtn">恢复显示全部列</button>
+      </div>`;
+      const restoreBtn = document.getElementById('emptyShowAllColsBtn');
+      if (restoreBtn) {
+        restoreBtn.addEventListener('click', () => resetSheetColumns(true, false));
+      }
+      return;
     }
 
     const widthsMap = computeColumnWidths(tableDiff, visibleCols);
@@ -906,22 +1375,19 @@
     }
     state.lastTableNaturalWidth = totalNaturalW;
 
-    const note = hiddenColCount > 0 ? `已隐藏 ${hiddenColCount} 个无差异列` : '';
-    renderStatsPills(tableDiff.stats, note);
-    renderOutline(null);
-
     if (state.layout === 'unified') {
       el.diffRenderRoot.innerHTML = `<div class="table-unified-scroll" id="unifiedScrollContainer">
-        ${buildTableHtml(tableDiff, visibleCols, widthsMap, 'unified', state.searchQuery)}
+        ${buildTableHtml(tableDiff, visibleCols, widthsMap, 'unified', state.searchQuery, true)}
       </div>`;
       bindColumnResizers(el.diffRenderRoot, tableDiff, visibleCols);
+      bindColumnHeaderInteractions(el.diffRenderRoot, tableDiff, visibleCols);
     } else {
       el.diffRenderRoot.innerHTML = `<div class="table-split-container">
         <div class="table-split-pane left-pane" id="splitLeftPane">
-          ${buildTableHtml(tableDiff, visibleCols, widthsMap, 'left', state.searchQuery)}
+          ${buildTableHtml(tableDiff, visibleCols, widthsMap, 'left', state.searchQuery, true)}
         </div>
         <div class="table-split-pane right-pane" id="splitRightPane">
-          ${buildTableHtml(tableDiff, visibleCols, widthsMap, 'right', state.searchQuery)}
+          ${buildTableHtml(tableDiff, visibleCols, widthsMap, 'right', state.searchQuery, true)}
         </div>
       </div>`;
 
@@ -945,6 +1411,7 @@
       rightPane.addEventListener('scroll', () => syncScroll(rightPane, leftPane, 'right'), { passive: true });
 
       bindColumnResizers(el.diffRenderRoot, tableDiff, visibleCols);
+      bindColumnHeaderInteractions(el.diffRenderRoot, tableDiff, visibleCols);
       syncSplitTableRowHeights();
     }
   }
@@ -1354,6 +1821,7 @@
         layout: state.layout,
         docView: state.docView,
         zoom: state.zoomLevel,
+        colConfigs: serializeSheetColConfigs(),
       });
     }
   }
@@ -1508,10 +1976,14 @@
     updateSlotUI('right', rightDoc);
     state.activeSheetIndex = 0;
     state.customColWidths.clear();
+    state.sheetColConfigs.clear();
     state.keyColValue = 'auto';
     state.expandedHunks.clear();
 
     if (meta && meta.prefs) {
+      if (meta.prefs.colConfigs) {
+        hydrateSheetColConfigs(meta.prefs.colConfigs);
+      }
       if (meta.prefs.layout && (meta.prefs.layout === 'split' || meta.prefs.layout === 'unified')) {
         state.layout = meta.prefs.layout;
         el.layoutSegmented.querySelectorAll('button').forEach((b) => {
@@ -1797,6 +2269,7 @@ html, body { overflow: auto !important; height: auto !important; }
       const tmp = state.leftDoc;
       state.leftDoc = state.rightDoc;
       state.rightDoc = tmp;
+      state.sheetColConfigs.clear();
       updateSlotUI('left', state.leftDoc);
       updateSlotUI('right', state.rightDoc);
       if (state.leftDoc && state.rightDoc) recomputeAndRender(true, true);
@@ -1876,6 +2349,39 @@ html, body { overflow: auto !important; height: auto !important; }
       state.colWidthPreset = el.colWidthPreset.value;
       state.customColWidths.clear();
       recomputeAndRender(false);
+    });
+
+    // Column Manager Popover & Header Context Menu Global Dismissal
+    el.colManagerBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeColContextMenu();
+      const willOpen = el.colManagerPopover.classList.contains('hidden');
+      if (willOpen && state.currentResult && state.currentResult.mode === 'table') {
+        renderColManagerPopoverList(state.currentResult);
+        el.colManagerPopover.classList.remove('hidden');
+      } else {
+        el.colManagerPopover.classList.add('hidden');
+      }
+    });
+
+    el.colManagerPopover.addEventListener('click', (e) => e.stopPropagation());
+    el.colShowAllBtn.addEventListener('click', () => resetSheetColumns(true, false));
+    el.colResetOrderBtn.addEventListener('click', () => resetSheetColumns(false, true));
+
+    window.addEventListener('click', (e) => {
+      if (!el.colManagerPopover.classList.contains('hidden') && !e.target.closest('#colManagerAnchor')) {
+        el.colManagerPopover.classList.add('hidden');
+      }
+      if (!el.colContextMenu.classList.contains('hidden') && !e.target.closest('#colContextMenu')) {
+        closeColContextMenu();
+      }
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        el.colManagerPopover.classList.add('hidden');
+        closeColContextMenu();
+      }
     });
 
     el.outlineToggleBtn.addEventListener('click', () => {
@@ -2012,6 +2518,7 @@ html, body { overflow: auto !important; height: auto !important; }
       updateSlotUI('right', state.rightDoc);
       state.activeSheetIndex = 0;
       state.customColWidths.clear();
+      state.sheetColConfigs.clear();
       closePasteModal();
       recomputeAndRender(true, true);
     });
@@ -2134,6 +2641,7 @@ html, body { overflow: auto !important; height: auto !important; }
         updateSlotUI(side, doc);
         state.activeSheetIndex = 0;
         state.customColWidths.clear();
+        state.sheetColConfigs.clear();
         state.keyColValue = 'auto';
         state.expandedHunks.clear();
         if (state.leftDoc && state.rightDoc) {
@@ -2155,6 +2663,7 @@ html, body { overflow: auto !important; height: auto !important; }
         if (!preserveViewPosition) {
           state.activeSheetIndex = 0;
           state.customColWidths.clear();
+          state.sheetColConfigs.clear();
           state.keyColValue = 'auto';
           state.expandedHunks.clear();
         } else if (docA.sheets || docB.sheets) {
@@ -2302,6 +2811,9 @@ html, body { overflow: auto !important; height: auto !important; }
         case 'toggleMinimap':
           el.minimapToggle.checked = !el.minimapToggle.checked;
           el.minimapToggle.dispatchEvent(new Event('change'));
+          break;
+        case 'resetColumns':
+          resetSheetColumns(true, true);
           break;
       }
     },

@@ -113,6 +113,23 @@
           <option value="compact">列宽: 紧凑</option>
         </select>
 
+        <div class="col-manager-anchor" id="colManagerAnchor">
+          <button type="button" class="btn" id="colManagerBtn" title="勾选显示/隐藏指定列，或调整列的排列顺序（仅在软件内生效，不修改源文件）">
+            <span>☷ 列管理</span>
+            <span class="col-manager-count" id="colManagerCount"></span>
+          </button>
+          <div class="col-manager-popover hidden" id="colManagerPopover">
+            <div class="col-manager-header">
+              <span class="col-manager-tip">仅改变对比视图，不修改源文件</span>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn" style="padding:2px 7px;font-size:11.5px;" id="colShowAllBtn">全部显示</button>
+                <button type="button" class="btn" style="padding:2px 7px;font-size:11.5px;" id="colResetOrderBtn">重置顺序</button>
+              </div>
+            </div>
+            <div class="col-manager-list" id="colManagerList"></div>
+          </div>
+        </div>
+
         <label class="toggle-chip checked" id="headerRowChip" title="将表格第 1 行作为表头列名并按列名对齐">
           <input type="checkbox" id="headerRowToggle" checked />
           <span>首行为表头</span>
@@ -289,6 +306,9 @@
       </div>
     </div>
   </div>
+
+  <!-- Column Header Right-Click Context Menu -->
+  <div class="col-context-menu hidden" id="colContextMenu"></div>
 
   <script src="js/zip-xml.js"></script>
   <script src="js/parsers.js"></script>
