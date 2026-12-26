@@ -167,7 +167,20 @@
       <!-- Outline & Search & Diff Navigation -->
       <div class="toolbar-group">
         <button class="btn hidden" id="outlineToggleBtn" title="显示或隐藏章节大纲侧边栏">目录大纲</button>
-        <input type="search" class="search-ctrl" id="searchInput" placeholder="搜索过滤内容..." />
+        <div class="search-suite" id="searchSuite">
+          <div class="segmented search-mode-seg" id="searchModeSegmented">
+            <button type="button" data-search-mode="locate" class="active" title="定位模式：保留完整上下文并逐处跳转高亮（类似 Word 查找）">定位</button>
+            <button type="button" data-search-mode="filter" title="过滤模式：隐藏未命中的行或段落，仅保留匹配项">过滤</button>
+          </div>
+          <div class="search-box-wrap">
+            <input type="search" class="search-ctrl" id="searchInput" placeholder="查找定位内容 (⌘F)..." autocomplete="off" />
+            <span class="search-count-badge hidden" id="searchCountLabel">0/0</span>
+          </div>
+          <button type="button" class="btn btn-icon search-step-btn" id="prevSearchBtn" disabled title="上一处搜索匹配 (Shift+Enter / ⇧⌘G)">▲</button>
+          <button type="button" class="btn btn-icon search-step-btn" id="nextSearchBtn" disabled title="下一处搜索匹配 (Enter / ⌘G)">▼</button>
+          <button type="button" class="btn" id="searchPaneToggleBtn" title="显示或隐藏 Word 风格搜索结果上下文导航窗格 (⌥⌘F)">结果窗格</button>
+        </div>
+        <div class="toolbar-divider"></div>
         <button class="btn btn-icon" id="prevDiffBtn" disabled title="上一处差异 (快捷键 [ )">↑ 上一处</button>
         <button class="btn btn-icon" id="nextDiffBtn" disabled title="下一处差异 (快捷键 ] )">↓ 下一处</button>
         <span id="diffCursorLabel" style="font-size:12px;color:var(--text-muted);min-width:38px;"></span>
@@ -188,6 +201,18 @@
           <span id="outlineCount" style="font-weight:400;color:var(--text-muted);"></span>
         </div>
         <div class="outline-list" id="outlineList"></div>
+      </aside>
+
+      <aside class="search-nav-sidebar hidden" id="searchNavSidebar" aria-label="搜索结果导航窗格">
+        <div class="search-nav-header">
+          <div class="search-nav-title">
+            <span>🔍 搜索结果</span>
+            <span class="search-nav-summary" id="searchNavSummary">0 处匹配</span>
+          </div>
+          <button type="button" class="btn btn-icon" id="closeSearchNavBtn" title="收起搜索结果窗格">✕</button>
+        </div>
+        <div class="search-nav-subbar" id="searchNavSubbar">点击任一结果即可跳转到原文并查看完整上下文</div>
+        <div class="search-nav-list" id="searchNavList"></div>
       </aside>
 
       <section class="diff-viewport" id="diffViewport">
@@ -315,6 +340,7 @@
   <script src="js/diff-engine.js"></script>
   <script src="js/history-store.js"></script>
   <script src="js/minimap.js"></script>
+  <script src="js/search-navigator.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>

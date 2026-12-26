@@ -21,6 +21,8 @@
   let activeScrollHandler = null;
   let cachedSegments = []; // [{ y0Ratio, y1Ratio, status, leftFill, rightFill, isTable, label, anchorId }]
   let activeFocusAnchorId = null;
+  let searchMarkerRatios = []; // normalized [0..1] vertical positions for search hits
+  let activeSearchMarkerIdx = -1;
   let redrawRaf = 0;
   let isDragging = false;
   let dragGrabOffsetPx = 0;
@@ -44,6 +46,9 @@
         insGutter: '#22c55e',
         missingTint: 'rgba(15, 23, 42, 0.45)',
         focusColor: '#60a5fa',
+        searchHitTick: '#38bdf8',
+        searchActiveTick: '#f97316',
+        searchActiveBorder: '#fff7ed',
       };
     }
     return {
@@ -62,6 +67,9 @@
       insGutter: '#22c55e',
       missingTint: 'rgba(203, 213, 225, 0.35)',
       focusColor: '#2563eb',
+      searchHitTick: '#0284c7',
+      searchActiveTick: '#f97316',
+      searchActiveBorder: '#ffffff',
     };
   }
 
@@ -391,7 +399,39 @@
       }
     }
 
-    // 4. Active jump-cursor indicator triangle & line (Beyond Compare blue pointer)
+    // 4. Search hit ticks on the inner/left edge of the right-hand diff overview gutter
+    if (searchMarkerRatios.length > 0) {
+      const passiveH = 2.5;
+      const passiveW = 6.5;
+      const passiveX = Math.max(0, cssW - gutterW - 4.5);
+      const drawnBuckets = new Set();
+
+      ctx.fillStyle = pal.searchHitTick;
+      for (let i = 0; i < searchMarkerRatios.length; i++) {
+        if (i === activeSearchMarkerIdx) continue;
+        const r = Math.min(1, Math.max(0, searchMarkerRatios[i]));
+        const ty = Math.max(0, Math.min(cssH - passiveH, r * cssH - passiveH / 2));
+        const bucket = Math.round(ty * 2);
+        if (drawnBuckets.has(bucket)) continue;
+        drawnBuckets.add(bucket);
+        ctx.fillRect(passiveX, ty, passiveW, passiveH);
+      }
+
+      if (activeSearchMarkerIdx >= 0 && activeSearchMarkerIdx < searchMarkerRatios.length) {
+        const ar = Math.min(1, Math.max(0, searchMarkerRatios[activeSearchMarkerIdx]));
+        const activeH = 4;
+        const activeX = Math.max(0, cssW - gutterW - 6.5);
+        const activeW = cssW - activeX - 0.5;
+        const ay = Math.max(0, Math.min(cssH - activeH, ar * cssH - activeH / 2));
+
+        ctx.fillStyle = pal.searchActiveBorder;
+        ctx.fillRect(Math.max(0, activeX - 0.5), Math.max(0, ay - 0.5), activeW + 1, activeH + 1);
+        ctx.fillStyle = pal.searchActiveTick;
+        ctx.fillRect(activeX, ay, activeW, activeH);
+      }
+    }
+
+    // 5. Active jump-cursor indicator triangle & line (Beyond Compare blue pointer)
     if (focusY != null) {
       const fy = Math.max(4, Math.min(cssH - 4, focusY));
       ctx.fillStyle = pal.focusColor;
@@ -538,7 +578,24 @@
     }
   }
 
+  function setSearchMarkers(ratios, activeIndex) {
+    searchMarkerRatios = Array.isArray(ratios)
+      ? ratios.filter((r) => typeof r === 'number' && Number.isFinite(r))
+      : [];
+    activeSearchMarkerIdx =
+      typeof activeIndex === 'number' &&
+      activeIndex >= 0 &&
+      activeIndex < searchMarkerRatios.length
+        ? activeIndex
+        : -1;
+    if (enabled && primaryScroller) {
+      paintCanvas();
+    }
+  }
+
   function hide() {
+    searchMarkerRatios = [];
+    activeSearchMarkerIdx = -1;
     if (containerEl) containerEl.classList.add('hidden');
     if (tooltipEl) tooltipEl.classList.add('hidden');
     detachScrollerListener();
@@ -670,6 +727,7 @@
     scheduleRedraw,
     setEnabled,
     setActiveFocusAnchor,
+    setSearchMarkers,
     hide,
   };
 })(window);

@@ -10,9 +10,9 @@
     <RootNamespace>DocCompareWin</RootNamespace>
     <ApplicationIcon>AppIcon.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>1.6.0</Version>
-    <AssemblyVersion>1.6.0.0</AssemblyVersion>
-    <FileVersion>1.6.0.0</FileVersion>
+    <Version>1.6.1</Version>
+    <AssemblyVersion>1.6.1.0</AssemblyVersion>
+    <FileVersion>1.6.1.0</FileVersion>
     <Product>DocCompare</Product>
     <Company>Jinhui Lyu</Company>
     <Description>DocCompare — 多格式智能文档与多行表格对比软件</Description>

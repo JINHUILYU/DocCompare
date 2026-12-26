@@ -301,7 +301,11 @@ internal sealed class MainForm : Form
         viewMenu.DropDownItems.Add(MakeItem("实际大小 (100%)", Keys.Control | Keys.D0, (_, _) => SendMenuCmd("zoomReset")));
         viewMenu.DropDownItems.Add(MakeItem("一屏看全所有列 (适配页宽)", Keys.Control | Keys.Alt | Keys.D0, (_, _) => SendMenuCmd("zoomFitWidth")));
         viewMenu.DropDownItems.Add(new ToolStripSeparator());
-        viewMenu.DropDownItems.Add(MakeItem("搜索过滤内容...", Keys.Control | Keys.F, (_, _) => SendMenuCmd("focusSearch")));
+        viewMenu.DropDownItems.Add(MakeItem("查找与定位内容...", Keys.Control | Keys.F, (_, _) => SendMenuCmd("focusSearch")));
+        viewMenu.DropDownItems.Add(MakeItem("查找下一处", Keys.Control | Keys.G, (_, _) => SendMenuCmd("findNext")));
+        viewMenu.DropDownItems.Add(MakeItem("查找上一处", Keys.Control | Keys.Shift | Keys.G, (_, _) => SendMenuCmd("findPrev")));
+        viewMenu.DropDownItems.Add(MakeItem("切换搜索结果导航窗格", Keys.Control | Keys.Alt | Keys.F, (_, _) => SendMenuCmd("toggleSearchPane")));
+        viewMenu.DropDownItems.Add(new ToolStripSeparator());
         viewMenu.DropDownItems.Add(MakeItem("切换浅色 / 深色主题", Keys.Control | Keys.Shift | Keys.L, (_, _) => SendMenuCmd("toggleTheme")));
 
         // 3. Help Menu

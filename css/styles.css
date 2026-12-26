@@ -381,6 +381,81 @@ html, body {
   width: 155px;
 }
 
+/* Contextual Search Suite in Toolbar */
+.search-suite {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.search-mode-seg button {
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.search-box-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.search-box-wrap #searchInput {
+  width: 220px;
+  padding-right: 64px;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+
+.search-box-wrap #searchInput:placeholder-shown {
+  padding-right: 10px;
+}
+
+.search-box-wrap #searchInput::-webkit-search-cancel-button {
+  cursor: pointer;
+}
+
+.search-box-wrap #searchInput:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.search-count-badge {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-header);
+  border: 1px solid var(--border-light);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.search-count-badge.no-hit {
+  background: var(--diff-del-cell-bg);
+  border-color: var(--diff-del-border);
+  color: var(--diff-del-text);
+}
+
+.search-step-btn {
+  padding: 4px 7px;
+  font-size: 10.5px;
+  line-height: 1.15;
+  min-width: 25px;
+}
+
+#searchPaneToggleBtn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .zoom-ctrl-group {
   display: inline-flex;
   align-items: center;
@@ -596,6 +671,279 @@ html, body {
 .outline-dot.added { background: #22c55e; }
 .outline-dot.removed { background: #ef4444; }
 .outline-dot.equal { background: transparent; }
+
+/* =========================================================
+   WORD-STYLE SEARCH RESULTS NAVIGATION SIDEBAR
+   ========================================================= */
+.search-nav-sidebar {
+  width: 288px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border);
+  min-height: 0;
+}
+
+.search-nav-header {
+  padding: 8px 10px 8px 12px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-light);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.search-nav-header #closeSearchNavBtn {
+  padding: 3px 7px;
+  font-size: 12px;
+  line-height: 1;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.search-nav-header #closeSearchNavBtn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-light);
+  color: var(--text-main);
+}
+
+.search-nav-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 700;
+  font-size: 12.5px;
+  color: var(--text-main);
+  min-width: 0;
+}
+
+.search-nav-summary {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.search-nav-subbar {
+  padding: 6px 12px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  background: var(--bg-app);
+  border-bottom: 1px solid var(--border-light);
+  flex-shrink: 0;
+}
+
+.search-switch-locate-btn {
+  display: inline;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 0 2px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.search-switch-locate-btn:hover {
+  color: var(--accent-hover);
+}
+
+.search-nav-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+
+.search-sheet-group {
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.search-sheet-group.other-sheet {
+  cursor: pointer;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.28);
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.search-sheet-group.other-sheet:hover {
+  border-color: var(--accent);
+  background: rgba(37, 99, 235, 0.14);
+}
+
+[data-theme="dark"] .search-sheet-group.other-sheet {
+  border-color: rgba(96, 165, 250, 0.32);
+}
+
+[data-theme="dark"] .search-sheet-group.other-sheet:hover {
+  border-color: var(--accent);
+  background: rgba(59, 130, 246, 0.26);
+}
+
+.search-hit-card {
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-panel);
+  color: var(--text-main);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
+}
+
+.search-hit-card:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.search-hit-card.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent), var(--shadow-sm);
+}
+
+.search-hit-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.search-hit-loc {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.search-hit-card.active .search-hit-loc {
+  color: var(--accent);
+}
+
+.search-hit-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  line-height: 1.35;
+}
+
+.search-hit-badge.badge-modified {
+  background: var(--diff-mod-cell-bg);
+  color: var(--diff-mod-badge);
+}
+
+.search-hit-badge.badge-added {
+  background: var(--diff-ins-cell-bg);
+  color: var(--diff-ins-text);
+}
+
+.search-hit-badge.badge-removed {
+  background: var(--diff-del-cell-bg);
+  color: var(--diff-del-text);
+}
+
+.search-hit-badge.badge-equal {
+  background: var(--bg-header);
+  color: var(--text-muted);
+}
+
+.search-hit-snippet {
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--text-main);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.search-hit-snippet mark {
+  background: #fde047;
+  color: #0f172a;
+  font-weight: 600;
+  padding: 0 2px;
+  border-radius: 2.5px;
+}
+
+.search-hit-card.active .search-hit-snippet mark {
+  background: #ea580c;
+  color: #ffffff;
+}
+
+[data-theme="dark"] .search-hit-snippet mark {
+  background: #eab308;
+  color: #0f172a;
+}
+
+[data-theme="dark"] .search-hit-card.active .search-hit-snippet mark {
+  background: #f97316;
+  color: #0f172a;
+}
+
+.search-nav-empty {
+  padding: 32px 16px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.search-nav-more,
+.search-nav-cap,
+.search-nav-note {
+  padding: 8px 10px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border-radius: 6px;
+  border: 1px dashed var(--border-light);
+  flex-shrink: 0;
+}
 
 .diff-viewport {
   flex: 1;
@@ -1426,12 +1774,82 @@ tr.collapsed-banner:hover td {
   color: var(--accent);
 }
 
-/* Search Keyword Highlight */
+/* Search Keyword Highlight (Passive & Active + Contextual Row Halo) */
 mark.kw-hit {
   background: #fde047;
   color: #0f172a;
-  padding: 0 1px;
-  border-radius: 2px;
+  padding: 0 2px;
+  border-radius: 2.5px;
+  box-shadow: 0 0 0 1px rgba(202, 138, 4, 0.25);
+}
+
+[data-theme="dark"] mark.kw-hit {
+  background: #eab308;
+  color: #0f172a;
+  box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.42);
+}
+
+mark.kw-hit.kw-hit-active {
+  background: #ea580c;
+  color: #ffffff;
+  font-weight: 600;
+  border-radius: 3px;
+  padding: 0 3px;
+  box-shadow: 0 0 0 2px var(--bg-panel), 0 0 0 4px var(--accent);
+  scroll-margin: 80px;
+  position: relative;
+  z-index: 2;
+}
+
+[data-theme="dark"] mark.kw-hit.kw-hit-active {
+  background: #f97316;
+  color: #0f172a;
+  font-weight: 700;
+  box-shadow: 0 0 0 2px var(--bg-panel), 0 0 0 4px var(--active-ring);
+}
+
+tr.search-context-row-active > td,
+tr.search-context-row-active > th {
+  box-shadow: inset 0 1.5px 0 rgba(37, 99, 235, 0.42), inset 0 -1.5px 0 rgba(37, 99, 235, 0.42);
+}
+
+tr.search-context-row-active > td:first-child,
+tr.search-context-row-active > th:first-child {
+  box-shadow: inset 3.5px 0 0 var(--accent), inset 0 1.5px 0 rgba(37, 99, 235, 0.42), inset 0 -1.5px 0 rgba(37, 99, 235, 0.42);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+[data-theme="dark"] tr.search-context-row-active > td,
+[data-theme="dark"] tr.search-context-row-active > th {
+  box-shadow: inset 0 1.5px 0 rgba(96, 165, 250, 0.48), inset 0 -1.5px 0 rgba(96, 165, 250, 0.48);
+}
+
+[data-theme="dark"] tr.search-context-row-active > td:first-child,
+[data-theme="dark"] tr.search-context-row-active > th:first-child {
+  box-shadow: inset 3.5px 0 0 var(--accent), inset 0 1.5px 0 rgba(96, 165, 250, 0.48), inset 0 -1.5px 0 rgba(96, 165, 250, 0.48);
+}
+
+tr.row-equal.search-context-row-active > td:not(.rownum-col):not(.cell-missing-row),
+table.code-diff-table tr.line-equal.search-context-row-active > td.code-cell {
+  background: var(--accent-soft);
+}
+
+.doc-row.search-context-row-active,
+.doc-block-card.search-context-row-active,
+.doc-row-split.search-context-row-active > .doc-block-card {
+  box-shadow: inset 3.5px 0 0 var(--accent), 0 0 0 1.5px rgba(37, 99, 235, 0.42);
+}
+
+[data-theme="dark"] .doc-row.search-context-row-active,
+[data-theme="dark"] .doc-block-card.search-context-row-active,
+[data-theme="dark"] .doc-row-split.search-context-row-active > .doc-block-card {
+  box-shadow: inset 3.5px 0 0 var(--accent), 0 0 0 1.5px rgba(96, 165, 250, 0.48);
+}
+
+.doc-block-card.search-context-row-active:not(.status-modified):not(.status-added):not(.status-removed):not(.status-placeholder),
+.doc-row-split.search-context-row-active > .doc-block-card:not(.status-modified):not(.status-added):not(.status-removed):not(.status-placeholder) {
+  background: var(--accent-soft);
 }
 
 /* Paste Text Modal */

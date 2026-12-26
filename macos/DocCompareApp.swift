@@ -898,7 +898,12 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "搜索过滤内容...", action: #selector(menuFocusSearch), keyEquivalent: "f")
+        editMenu.addItem(withTitle: "查找与定位内容...", action: #selector(menuFocusSearch), keyEquivalent: "f")
+        editMenu.addItem(withTitle: "查找下一处", action: #selector(menuFindNext), keyEquivalent: "g")
+        let findPrevItem = editMenu.addItem(withTitle: "查找上一处", action: #selector(menuFindPrev), keyEquivalent: "g")
+        findPrevItem.keyEquivalentModifierMask = [.command, .shift]
+        let toggleSearchPaneItem = editMenu.addItem(withTitle: "切换搜索结果导航窗格", action: #selector(menuToggleSearchPane), keyEquivalent: "f")
+        toggleSearchPaneItem.keyEquivalentModifierMask = [.command, .option]
 
         // 4. View Menu
         let viewMenuItem = NSMenuItem()
@@ -999,6 +1004,9 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
     @objc private func menuPasteCompare() { sendMenuCmd("pasteModal") }
     @objc private func menuExportReport() { sendMenuCmd("exportReport") }
     @objc private func menuFocusSearch() { sendMenuCmd("focusSearch") }
+    @objc private func menuFindNext() { sendMenuCmd("findNext") }
+    @objc private func menuFindPrev() { sendMenuCmd("findPrev") }
+    @objc private func menuToggleSearchPane() { sendMenuCmd("toggleSearchPane") }
     @objc private func menuLayoutSplit() { sendMenuCmd("layoutSplit") }
     @objc private func menuLayoutUnified() { sendMenuCmd("layoutUnified") }
     @objc private func menuToggleWrap() { sendMenuCmd("toggleWrap") }
