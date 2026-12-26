@@ -1,36 +1,142 @@
-name: Build and Release macOS App
+name: Build and Release Windows & macOS Apps
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.1)'
+        description: 'Release tag (e.g. v1.6.0)'
         required: true
-        default: 'v1.0.1'
+        default: 'v1.6.0'
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  build-windows:
+    name: Build Windows x64 (Installer & Portable)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Compile Windows x64 Native App & Inno Setup Installer
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $version = $tag.TrimStart('v', 'V')
+          Write-Host "Building DocCompare Windows x64 v$version (tag: $tag)"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./windows/build_win.ps1 -Version $version
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          if-no-files-found: error
+          path: |
+            dist/DocCompare-*-Windows-x64-Setup.exe
+            dist/DocCompare-*-Windows-x64.zip
+
+  build-macos:
+    name: Build macOS Universal & Web Standalone
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build Universal macOS App & Packages
+      - name: Compile Universal macOS App, DMG & Web Package
         run: |
-          TAG="${{ github.event.inputs.tag }}"
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           VERSION="${TAG#v}"
+          echo "Building DocCompare macOS Universal & Web v${VERSION} (tag: ${TAG})"
           chmod +x macos/build_app.sh
           ./macos/build_app.sh "$VERSION"
 
-      - name: Create GitHub Release & Upload Assets
+      - name: Upload macOS & Web artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-and-web-packages
+          if-no-files-found: error
+          path: |
+            dist/DocCompare-*-macOS-*.dmg
+            dist/DocCompare-*-macOS-*.app.zip
+            dist/DocCompare-*-Web-Standalone.zip
+
+  release:
+    name: Publish Multi-Platform GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt & Release Notes
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          cd release-assets
+          ls -lh
+          sha256sum DocCompare-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          python3 - "$TAG" "$VERSION" << 'PY'
+          import pathlib, sys
+          tag, ver = sys.argv[1], sys.argv[2]
+          sums = pathlib.Path("SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+          notes = f"""## DocCompare {tag} — Windows & macOS 原生双平台发布
+
+          ### 本次更新亮点
+          - **新增 Windows x64 原生桌面版**（基于 `.NET 8 WinForms + WebView2` 自包含单文件构建，无需预装 .NET 环境）：
+            - 提供标准安装向导包 **`DocCompare-{ver}-Windows-x64-Setup.exe`**（支持无管理员权限当前用户安装或全局安装、自动创建开始菜单与桌面快捷方式）与免安装绿色便携包 **`DocCompare-{ver}-Windows-x64.zip`**。
+            - 完整对齐 macOS 原生版全部能力：原生 Windows 菜单栏与 `Ctrl+...` 快捷键、资源管理器拖拽文件获取真实路径、`%APPDATA%\\DocCompare` 对比历史记录持久化与磁盘实时刷新（`Ctrl+R` / `F5`）、以及 **Windows 端 GitHub 新版本自动检测与一键 SHA-256 校验在线升级**。
+          - **全平台核心对比体验同步（v{ver}）**：
+            - Excel (`.xlsx/.csv/.tsv`) 多行单元格原生自动换行、智能防错位行列对齐、**`15% ~ 200%` 真实列宽缩放与 `⇔ 一屏看全`**；
+            - **纯视图级自由隐藏列与表头拖拽移动列**（绝不修改源文件，配置随历史记录自动保存）；
+            - **VS Code + Beyond Compare 风格右侧双栏全景变更缩略图小窗口**；
+            - Word (`.docx`) 结构化章节/内嵌表格对比、Markdown (`.md`) 预览与源码双模式、JSON 自动格式化及单文件离线 HTML 报告导出。
+
+          ### 安装包下载指南
+          | 平台 | 推荐下载文件 | 说明 |
+          | :--- | :--- | :--- |
+          | **Windows 10 / 11 (64位) 安装版** | `DocCompare-{ver}-Windows-x64-Setup.exe` | 标准安装程序，支持桌面快捷方式与软件内自动升级 |
+          | **Windows 10 / 11 (64位) 绿色便携版** | `DocCompare-{ver}-Windows-x64.zip` | 解压即用（运行 `DocCompare.exe`），免安装且支持软件内原地自动升级 |
+          | **macOS 13+ (Apple Silicon & Intel)** | `DocCompare-{ver}-macOS-universal.dmg` | 双架构通用安装包，拖入 `Applications` 即可 |
+          | **跨平台纯浏览器离线版** | `DocCompare-{ver}-Web-Standalone.zip` | 解压双击 `index.html` 即可在任意现代浏览器离线运行 |
+
+          ### SHA-256 校验值
+          ```text
+          {sums}
+          ```
+          """
+          lines = [line[10:] if line.startswith("          ") else line for line in notes.splitlines()]
+          pathlib.Path("../RELEASE_NOTES.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          cat ../RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag }}
-          generate_release_notes: true
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: "DocCompare ${{ github.event.inputs.tag || github.ref_name }} — Windows & macOS 原生桌面版"
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: false
+          make_latest: true
           files: |
-            dist/*.dmg
-            dist/*.zip
-            dist/SHA256SUMS.txt
+            release-assets/DocCompare-*-Windows-x64-Setup.exe
+            release-assets/DocCompare-*-Windows-x64.zip
+            release-assets/DocCompare-*-macOS-*.dmg
+            release-assets/DocCompare-*-macOS-*.app.zip
+            release-assets/DocCompare-*-Web-Standalone.zip
+            release-assets/SHA256SUMS.txt

@@ -2166,7 +2166,7 @@ html, body { overflow: auto !important; height: auto !important; }
     };
   }
 
-  function hasNativeBridge() {
+  function hasMacBridge() {
     return Boolean(
       window.webkit &&
         window.webkit.messageHandlers &&
@@ -2174,10 +2174,51 @@ html, body { overflow: auto !important; height: auto !important; }
     );
   }
 
+  function hasWinBridge() {
+    return Boolean(
+      window.chrome &&
+        window.chrome.webview &&
+        typeof window.chrome.webview.postMessage === 'function'
+    );
+  }
+
+  function hasNativeBridge() {
+    return hasMacBridge() || hasWinBridge();
+  }
+
   function postNativeMessage(msg) {
-    if (hasNativeBridge()) {
+    if (hasMacBridge()) {
       window.webkit.messageHandlers.nativeBridge.postMessage(msg);
+    } else if (hasWinBridge()) {
+      window.chrome.webview.postMessage(msg);
     }
+  }
+
+  /**
+   * On Windows WebView2, forwarding dropped File objects via postMessageWithAdditionalObjects
+   * lets the C# host read CoreWebView2File.Path so comparison history records real disk paths!
+   */
+  function tryForwardDropToWebView2(files, specificSide, clientX, clientY) {
+    if (
+      hasWinBridge() &&
+      typeof window.chrome.webview.postMessageWithAdditionalObjects === 'function'
+    ) {
+      try {
+        window.chrome.webview.postMessageWithAdditionalObjects(
+          {
+            action: 'nativeDropFiles',
+            side: specificSide || null,
+            clientX: clientX || 0,
+            clientY: clientY || 0,
+          },
+          files.slice(0, 2)
+        );
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
   }
 
   function base64ToArrayBuffer(b64) {
@@ -2242,6 +2283,7 @@ html, body { overflow: auto !important; height: auto !important; }
         targetEl.classList.remove('drag-over');
         const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
         if (files.length === 0) return;
+        if (tryForwardDropToWebView2(files, specificSide, e.clientX, e.clientY)) return;
         if (files.length >= 2) {
           loadTwoFiles(files[0], files[1]);
         } else if (specificSide) {
@@ -2259,6 +2301,8 @@ html, body { overflow: auto !important; height: auto !important; }
     document.body.addEventListener('drop', (e) => {
       e.preventDefault();
       const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+      if (files.length === 0) return;
+      if (tryForwardDropToWebView2(files, null, e.clientX, e.clientY)) return;
       if (files.length >= 2) loadTwoFiles(files[0], files[1]);
       else if (files.length === 1) loadSingleFile(!state.leftDoc ? 'left' : 'right', files[0]);
     });
@@ -2446,8 +2490,120 @@ html, body { overflow: auto !important; height: auto !important; }
       { passive: false }
     );
 
-    // Keyboard shortcuts: [ / ] for diff nav, Cmd/Ctrl + (- / = / + / 0) for zoom
+    // Keyboard shortcuts: [ / ] for diff nav, Cmd/Ctrl + (- / = / + / 0) for zoom, plus Windows WebView2 app shortcuts
     window.addEventListener('keydown', (e) => {
+      const tag = (e.target && e.target.tagName) || '';
+      const isEditingField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+
+      if (hasWinBridge()) {
+        if (!e.ctrlKey && !e.altKey && !e.shiftKey && e.key === 'F5') {
+          e.preventDefault();
+          global.NativeHost.menuCommand('reloadFiles');
+          return;
+        }
+        if (e.ctrlKey && !e.metaKey) {
+          if (e.altKey && !e.shiftKey) {
+            if (e.code === 'Digit1') {
+              e.preventDefault();
+              postNativeMessage({ action: 'pickFile', side: 'left' });
+              return;
+            }
+            if (e.code === 'Digit2') {
+              e.preventDefault();
+              postNativeMessage({ action: 'pickFile', side: 'right' });
+              return;
+            }
+            if (e.code === 'KeyW') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('toggleWrap');
+              return;
+            }
+            if (e.code === 'KeyD') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('toggleOnlyDiff');
+              return;
+            }
+            if (e.code === 'KeyK') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('toggleHideSameCols');
+              return;
+            }
+            if (e.code === 'KeyR') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('resetColumns');
+              return;
+            }
+            if (e.code === 'KeyM') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('toggleMinimap');
+              return;
+            }
+          } else if (e.shiftKey && !e.altKey) {
+            if (e.code === 'KeyH') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('showHistory');
+              return;
+            }
+            if (e.code === 'KeyS') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('swap');
+              return;
+            }
+            if (e.code === 'KeyV' && !isEditingField) {
+              e.preventDefault();
+              global.NativeHost.menuCommand('pasteModal');
+              return;
+            }
+            if (e.code === 'KeyL') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('toggleTheme');
+              return;
+            }
+            if (e.code === 'Digit0') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('goHome');
+              return;
+            }
+          } else if (!e.shiftKey && !e.altKey) {
+            if (e.code === 'KeyO') {
+              e.preventDefault();
+              postNativeMessage({ action: 'pickBothFiles' });
+              return;
+            }
+            if (e.code === 'KeyR') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('reloadFiles');
+              return;
+            }
+            if (e.code === 'KeyS') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('exportReport');
+              return;
+            }
+            if (e.code === 'KeyF') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('focusSearch');
+              return;
+            }
+            if (e.code === 'KeyU') {
+              e.preventDefault();
+              postNativeMessage({ action: 'showUpdatePrompt' });
+              return;
+            }
+            if (e.code === 'Digit1') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('layoutSplit');
+              return;
+            }
+            if (e.code === 'Digit2') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('layoutUnified');
+              return;
+            }
+          }
+        }
+      }
+
       if (e.metaKey || e.ctrlKey) {
         if (e.key === '=' || e.key === '+') {
           e.preventDefault();
@@ -2466,8 +2622,7 @@ html, body { overflow: auto !important; height: auto !important; }
           return;
         }
       }
-      const tag = (e.target && e.target.tagName) || '';
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (isEditingField) return;
       if (e.key === '[') {
         e.preventDefault();
         jumpToDiff(-1);
@@ -2581,6 +2736,7 @@ html, body { overflow: auto !important; height: auto !important; }
    * fetch pre-staged files from local loopback server `/api/init`.
    */
   async function checkLocalCliBootstrap() {
+    if (hasNativeBridge()) return;
     if (!/^https?:$/i.test(window.location.protocol)) return;
     try {
       const resp = await fetch('/api/init', { cache: 'no-store' });
@@ -2818,6 +2974,19 @@ html, body { overflow: auto !important; height: auto !important; }
       }
     },
   };
+
+  // Adapt shortcut symbols in tooltips automatically on Windows / Linux
+  if (/Win|Linux/i.test(navigator.platform || navigator.userAgent || '')) {
+    document.querySelectorAll('[title]').forEach((node) => {
+      const t = node.getAttribute('title');
+      if (t && /[⌘⌥⇧]/.test(t)) {
+        node.setAttribute(
+          'title',
+          t.replace(/⇧/g, 'Shift+').replace(/⌥/g, 'Alt+').replace(/⌘/g, 'Ctrl+').replace(/\+\+/g, '+')
+        );
+      }
+    });
+  }
 
   setupEvents();
   if (global.HistoryStore) {

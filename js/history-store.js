@@ -17,7 +17,7 @@
   let cachedList = [];
   const listeners = new Set();
 
-  function hasNativeBridge() {
+  function hasMacBridge() {
     return Boolean(
       window.webkit &&
         window.webkit.messageHandlers &&
@@ -25,9 +25,23 @@
     );
   }
 
+  function hasWinBridge() {
+    return Boolean(
+      window.chrome &&
+        window.chrome.webview &&
+        typeof window.chrome.webview.postMessage === 'function'
+    );
+  }
+
+  function hasNativeBridge() {
+    return hasMacBridge() || hasWinBridge();
+  }
+
   function postNative(msg) {
-    if (hasNativeBridge()) {
+    if (hasMacBridge()) {
       window.webkit.messageHandlers.nativeBridge.postMessage(msg);
+    } else if (hasWinBridge()) {
+      window.chrome.webview.postMessage(msg);
     }
   }
 

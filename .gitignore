@@ -4,6 +4,11 @@ dist/
 *.zip
 SHA256SUMS.txt
 
+# Windows .NET build intermediates
+windows/bin/
+windows/obj/
+windows/publish/
+
 # macOS temporary icon intermediates
 macos/AppIcon.iconset/
 macos/icon_1024.png
