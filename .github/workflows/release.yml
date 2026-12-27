@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.6.1)'
+        description: 'Release tag (e.g. v1.6.2)'
         required: true
-        default: 'v1.6.1'
+        default: 'v1.6.2'
 
 permissions:
   contents: write
@@ -97,6 +97,7 @@ jobs:
           notes = f"""## DocCompare {tag} — Windows & macOS 原生双平台发布
 
           ### 本次更新亮点
+          - **优化搜索定位后清除搜索框的视口保持体验（v1.6.2）**：通过搜索跳转到目标位置后，点击搜索框 `×` 或清空关键词时**精准固定在当前定位行与上下文视口位置**（自动补偿侧栏收起与多行折行高度变化，兼容定位模式、过滤模式及「只看差异」视图），不再回跳至文档开头。
           - **新增类 Word 上下文「定位」搜索与左侧「🔍 搜索结果」导航窗格（`定位 | 过滤` 双模式）**：
             - **保留完整上下文的「定位」模式（默认）**：在 Excel 多行表格、Word 文档、Markdown 与代码对比中搜索关键词时，完整保留匹配项上下的全部周边行与段落语境（开启“只看差异”时亦自动保留匹配处周边上下文并支持一键展开折叠区）；支持 `Enter` / `Shift+Enter`、`Ctrl+G` / `⌘G`、`F3` / `Shift+F3` 逐处精准循环跳转、双向平滑滚动居中与当前命中项/配对行联动高亮。
             - **左侧「🔍 搜索结果」导航窗格（`Ctrl+Alt+F` / `⌥⌘F`）**：类 Microsoft Word 查找结果侧边栏，集中列出全部命中项的位置标签（行号、列名、旧版/新版侧或章节段落）与关键词前后文高亮摘要卡片，点击任意卡片瞬间直达正文；支持 **Excel 多工作表（Sheet）跨表命中统计与一键跨表跳转**。

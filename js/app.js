@@ -25,6 +25,7 @@
     pairedSheets: [], // [{ name, rowsA, rowsB, diffCache }]
     searchQuery: '',
     searchMode: 'locate', // 'locate' | 'filter'
+    pinnedContextAnchor: null, // { mode, sheetIdx, pairIdx, itemIndex }
     expandedHunks: new Set(),
     diffAnchors: [], // DOM elements for prev/next diff navigation
     activeDiffIdx: -1,
@@ -223,6 +224,8 @@
       state.sheetColConfigs.clear();
       state.keyColValue = 'auto';
       state.expandedHunks.clear();
+      state.pinnedContextAnchor = null;
+      lastSearchOriginAnchor = null;
       if (state.leftDoc && state.rightDoc) {
         recomputeAndRender(true, true, { autoFocusFirst: Boolean(state.searchQuery) });
       }
@@ -243,6 +246,8 @@
       state.sheetColConfigs.clear();
       state.keyColValue = 'auto';
       state.expandedHunks.clear();
+      state.pinnedContextAnchor = null;
+      lastSearchOriginAnchor = null;
       recomputeAndRender(true, true, { autoFocusFirst: Boolean(state.searchQuery) });
     } catch (err) {
       alert(`文件解析失败：\n${err.message || err}`);
@@ -690,37 +695,289 @@
    * so multiline wrapped cells stay strictly aligned horizontally.
    */
   let syncHeightRaf = 0;
+  function syncSplitTableRowHeightsNow() {
+    if (syncHeightRaf) {
+      cancelAnimationFrame(syncHeightRaf);
+      syncHeightRaf = 0;
+    }
+    const leftTable = el.diffRenderRoot.querySelector('table[data-pane="left"]');
+    const rightTable = el.diffRenderRoot.querySelector('table[data-pane="right"]');
+    if (!leftTable || !rightTable) return;
+
+    const leftRows = leftTable.querySelectorAll('tr[data-sync-row]');
+    const rightRows = rightTable.querySelectorAll('tr[data-sync-row]');
+    const count = Math.min(leftRows.length, rightRows.length);
+
+    // Step 1: reset explicit heights to measure natural wrapped content height
+    for (let i = 0; i < count; i++) {
+      leftRows[i].style.height = '';
+      rightRows[i].style.height = '';
+    }
+    // Step 2: batch read natural heights
+    const heights = new Array(count);
+    for (let i = 0; i < count; i++) {
+      heights[i] = Math.max(leftRows[i].offsetHeight, rightRows[i].offsetHeight);
+    }
+    // Step 3: batch write unified heights
+    for (let i = 0; i < count; i++) {
+      const h = `${heights[i]}px`;
+      leftRows[i].style.height = h;
+      rightRows[i].style.height = h;
+    }
+    if (global.DiffMinimap) {
+      global.DiffMinimap.scheduleRedraw();
+    }
+  }
+
   function syncSplitTableRowHeights() {
     if (syncHeightRaf) cancelAnimationFrame(syncHeightRaf);
     syncHeightRaf = requestAnimationFrame(() => {
-      const leftTable = el.diffRenderRoot.querySelector('table[data-pane="left"]');
-      const rightTable = el.diffRenderRoot.querySelector('table[data-pane="right"]');
-      if (!leftTable || !rightTable) return;
-
-      const leftRows = leftTable.querySelectorAll('tr[data-sync-row]');
-      const rightRows = rightTable.querySelectorAll('tr[data-sync-row]');
-      const count = Math.min(leftRows.length, rightRows.length);
-
-      // Step 1: reset explicit heights to measure natural wrapped content height
-      for (let i = 0; i < count; i++) {
-        leftRows[i].style.height = '';
-        rightRows[i].style.height = '';
-      }
-      // Step 2: batch read natural heights
-      const heights = new Array(count);
-      for (let i = 0; i < count; i++) {
-        heights[i] = Math.max(leftRows[i].offsetHeight, rightRows[i].offsetHeight);
-      }
-      // Step 3: batch write unified heights
-      for (let i = 0; i < count; i++) {
-        const h = `${heights[i]}px`;
-        leftRows[i].style.height = h;
-        rightRows[i].style.height = h;
-      }
-      if (global.DiffMinimap) {
-        global.DiffMinimap.scheduleRedraw();
-      }
+      syncHeightRaf = 0;
+      syncSplitTableRowHeightsNow();
     });
+  }
+
+  // =========================================================
+  // Element-Relative Viewport Anchor Capture & Restoration
+  // =========================================================
+  let lastSearchOriginAnchor = null;
+
+  function escapeAttrVal(val) {
+    const s = String(val);
+    if (typeof global.CSS !== 'undefined' && typeof global.CSS.escape === 'function') {
+      return global.CSS.escape(s);
+    }
+    return s.replace(/["\\]/g, '\\$&');
+  }
+
+  function getViewportScrollers() {
+    if (!el.diffRenderRoot) {
+      return { primary: null, secondary: null, kind: null };
+    }
+    const splitLeft = el.diffRenderRoot.querySelector('#splitLeftPane');
+    if (splitLeft) {
+      const splitRight = el.diffRenderRoot.querySelector('#splitRightPane');
+      return { primary: splitLeft, secondary: splitRight || null, kind: 'split-table' };
+    }
+    const unified = el.diffRenderRoot.querySelector('#unifiedScrollContainer');
+    if (unified) {
+      return { primary: unified, secondary: null, kind: 'unified-table' };
+    }
+    const docScroll = el.diffRenderRoot.querySelector('.doc-scroll');
+    if (docScroll) {
+      return { primary: docScroll, secondary: null, kind: 'doc' };
+    }
+    const textScroll = el.diffRenderRoot.querySelector('.text-diff-scroll');
+    if (textScroll) {
+      return { primary: textScroll, secondary: null, kind: 'text' };
+    }
+    return { primary: null, secondary: null, kind: null };
+  }
+
+  function buildAnchorRecord(anchorEl, primary, scrollerRect, scrollTop, scrollLeft, secondaryScrollLeft) {
+    if (!anchorEl) {
+      return {
+        attrName: null,
+        attrVal: null,
+        parentItemIndex: null,
+        pairIdx: null,
+        itemIndex: null,
+        offsetTop: 0,
+        scrollTop,
+        scrollLeft,
+        secondaryScrollLeft,
+      };
+    }
+    const hasPair = anchorEl.hasAttribute('data-pair-idx');
+    const attrName = hasPair ? 'data-pair-idx' : 'data-item-index';
+    const attrVal = anchorEl.getAttribute(attrName);
+    const parentItemEl = hasPair ? anchorEl.closest('[data-item-index]') : null;
+    const parentItemIndex =
+      parentItemEl && primary.contains(parentItemEl)
+        ? parentItemEl.getAttribute('data-item-index')
+        : null;
+
+    const rawPair = hasPair ? parseInt(attrVal, 10) : NaN;
+    const rawItem =
+      attrName === 'data-item-index'
+        ? parseInt(attrVal, 10)
+        : parentItemIndex != null
+        ? parseInt(parentItemIndex, 10)
+        : NaN;
+
+    const anchorRect = anchorEl.getBoundingClientRect();
+    return {
+      attrName,
+      attrVal,
+      parentItemIndex,
+      pairIdx: Number.isFinite(rawPair) ? rawPair : null,
+      itemIndex: Number.isFinite(rawItem) ? rawItem : null,
+      offsetTop: anchorRect.top - scrollerRect.top,
+      scrollTop,
+      scrollLeft,
+      secondaryScrollLeft,
+    };
+  }
+
+  function captureViewportAnchor() {
+    const { primary, secondary, kind } = getViewportScrollers();
+    if (!primary || el.diffRenderRoot.classList.contains('hidden')) return null;
+
+    const scrollerRect = primary.getBoundingClientRect();
+    if (scrollerRect.height <= 0) return null;
+
+    const scrollTop = primary.scrollTop;
+    const scrollLeft = primary.scrollLeft;
+    const secondaryScrollLeft = secondary ? secondary.scrollLeft : null;
+
+    let stickyHeaderOffset = 0;
+    if (kind === 'split-table' || kind === 'unified-table') {
+      const thead = primary.querySelector('table.diff-grid > thead');
+      if (thead) {
+        stickyHeaderOffset = thead.getBoundingClientRect().height || thead.offsetHeight || 0;
+      }
+    }
+
+    // Priority 1: Active search context row or active hit's closest [data-pair-idx], [data-item-index]
+    // if currently visible inside primary's viewport
+    let activeCandidate = null;
+    const activeRowInPrimary = primary.querySelector('.search-context-row-active');
+    if (activeRowInPrimary) {
+      activeCandidate =
+        activeRowInPrimary.hasAttribute('data-pair-idx') ||
+        activeRowInPrimary.hasAttribute('data-item-index')
+          ? activeRowInPrimary
+          : activeRowInPrimary.closest('[data-pair-idx], [data-item-index]');
+    }
+    if (!activeCandidate) {
+      const activeMark = el.diffRenderRoot.querySelector('mark.kw-hit-active');
+      if (activeMark) {
+        const markOwner = activeMark.closest('[data-pair-idx], [data-item-index]');
+        if (markOwner && primary.contains(markOwner)) {
+          activeCandidate = markOwner;
+        } else if (markOwner && kind === 'split-table' && markOwner.hasAttribute('data-pair-idx')) {
+          const pIdx = markOwner.getAttribute('data-pair-idx');
+          activeCandidate = primary.querySelector(`tr[data-pair-idx="${escapeAttrVal(pIdx)}"]`);
+        }
+      }
+    }
+
+    if (activeCandidate && primary.contains(activeCandidate)) {
+      const rect = activeCandidate.getBoundingClientRect();
+      const topThreshold = scrollerRect.top + Math.max(24, stickyHeaderOffset);
+      if (
+        rect.height > 0 &&
+        rect.bottom > topThreshold &&
+        rect.top < scrollerRect.bottom - 16
+      ) {
+        return buildAnchorRecord(
+          activeCandidate,
+          primary,
+          scrollerRect,
+          scrollTop,
+          scrollLeft,
+          secondaryScrollLeft
+        );
+      }
+    }
+
+    // Priority 2: First visible [data-pair-idx] or [data-item-index] inside primary
+    // whose rect.bottom > scrollerRect.top + stickyHeaderOffset + 8
+    const minVisibleBottom = scrollerRect.top + stickyHeaderOffset + 8;
+    let candidates;
+    if (kind === 'split-table' || kind === 'unified-table') {
+      candidates = primary.querySelectorAll('tbody > tr[data-pair-idx]');
+    } else if (kind === 'doc') {
+      candidates = primary.querySelectorAll('.doc-container > [data-item-index]');
+    } else {
+      candidates = primary.querySelectorAll('tbody > tr[data-item-index], [data-pair-idx], [data-item-index]');
+    }
+
+    for (let i = 0; i < candidates.length; i++) {
+      const node = candidates[i];
+      const rect = node.getBoundingClientRect();
+      if (rect.height <= 0) continue;
+      if (rect.bottom > minVisibleBottom && rect.top < scrollerRect.bottom) {
+        if (kind === 'doc' && rect.top < scrollerRect.top) {
+          const innerRows = node.querySelectorAll('tbody > tr[data-pair-idx]');
+          for (let j = 0; j < innerRows.length; j++) {
+            const rRect = innerRows[j].getBoundingClientRect();
+            if (rRect.height > 0 && rRect.bottom > minVisibleBottom && rRect.top < scrollerRect.bottom) {
+              return buildAnchorRecord(
+                innerRows[j],
+                primary,
+                scrollerRect,
+                scrollTop,
+                scrollLeft,
+                secondaryScrollLeft
+              );
+            }
+          }
+        }
+        return buildAnchorRecord(
+          node,
+          primary,
+          scrollerRect,
+          scrollTop,
+          scrollLeft,
+          secondaryScrollLeft
+        );
+      }
+    }
+
+    return buildAnchorRecord(
+      null,
+      primary,
+      scrollerRect,
+      scrollTop,
+      scrollLeft,
+      secondaryScrollLeft
+    );
+  }
+
+  function restoreViewportAnchor(anchor) {
+    if (!anchor) return;
+    if (syncHeightRaf) {
+      syncSplitTableRowHeightsNow();
+    }
+
+    const { primary, secondary } = getViewportScrollers();
+    if (!primary) return;
+
+    let targetEl = null;
+    if (anchor.attrName && anchor.attrVal != null) {
+      const escapedVal = escapeAttrVal(anchor.attrVal);
+      if (anchor.parentItemIndex != null) {
+        const escapedParent = escapeAttrVal(anchor.parentItemIndex);
+        targetEl =
+          primary.querySelector(
+            `[data-item-index="${escapedParent}"] [${anchor.attrName}="${escapedVal}"]`
+          ) || primary.querySelector(`[data-item-index="${escapedParent}"]`);
+      } else {
+        targetEl = primary.querySelector(`[${anchor.attrName}="${escapedVal}"]`);
+      }
+    }
+
+    if (targetEl) {
+      const curOffset =
+        targetEl.getBoundingClientRect().top - primary.getBoundingClientRect().top;
+      primary.scrollTop = Math.max(0, primary.scrollTop + (curOffset - anchor.offsetTop));
+    } else {
+      primary.scrollTop = Math.max(0, anchor.scrollTop || 0);
+    }
+
+    primary.scrollLeft = Math.max(0, anchor.scrollLeft || 0);
+    if (secondary) {
+      secondary.scrollTop = primary.scrollTop;
+      secondary.scrollLeft = Math.max(
+        0,
+        anchor.secondaryScrollLeft != null ? anchor.secondaryScrollLeft : anchor.scrollLeft || 0
+      );
+    }
+
+    if (global.DiffMinimap) {
+      global.DiffMinimap.scheduleRedraw();
+    }
   }
 
   function bindColumnResizers(rootContainer, tableDiff, visibleCols) {
@@ -860,7 +1117,7 @@
 
   function applyColViewChange() {
     closeColContextMenu();
-    recomputeAndRender(false, false);
+    recomputeAndRender(false, false, { preserveViewport: !state.searchQuery });
     if (!el.colManagerPopover.classList.contains('hidden') && state.currentResult && state.currentResult.mode === 'table') {
       renderColManagerPopoverList(state.currentResult);
     }
@@ -1202,7 +1459,16 @@
   /**
    * Build HTML table string for either unified or single side of split table.
    */
-  function buildTableHtml(tableDiff, visibleCols, widthsMap, modeSide, query, allowColOps, forceAllRows) {
+  function buildTableHtml(
+    tableDiff,
+    visibleCols,
+    widthsMap,
+    modeSide,
+    query,
+    allowColOps,
+    forceAllRows,
+    pinnedPairIdxOverride
+  ) {
     const z = state.zoomLevel || 1;
     const rowNumWidth = modeSide === 'unified' ? 78 : 52;
     const scaledRowNumW = Math.max(20, Math.floor(rowNumWidth * z));
@@ -1254,25 +1520,39 @@
 
     if (forceAllRows) {
       keepRow.fill(1);
-    } else if (isFilterMode) {
+    } else if (isFilterMode && queryLower) {
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i];
         if (state.onlyDiff && r.status === 'equal') continue;
-        if (queryLower && !rowMatchesQuery(r.cells, queryLower, visibleCols)) continue;
+        if (!rowMatchesQuery(r.cells, queryLower, visibleCols)) continue;
         keepRow[i] = 1;
       }
     } else if (!state.onlyDiff) {
       // Locate mode (default): keep all surrounding rows visible in full context!
       keepRow.fill(1);
     } else {
-      // Locate mode + onlyDiff ON: keep diff rows PLUS any search-matching row with ±2 neighboring context rows
+      // Locate mode (or empty query) + onlyDiff ON: keep diff rows PLUS any search-matching or pinned row with ±2 neighboring context rows
       const TABLE_LOCATE_CTX = 2;
+      const pinnedPairIdx =
+        typeof pinnedPairIdxOverride === 'number'
+          ? pinnedPairIdxOverride
+          : allowColOps &&
+            state.pinnedContextAnchor &&
+            state.pinnedContextAnchor.mode === 'table' &&
+            state.pinnedContextAnchor.sheetIdx === state.activeSheetIndex &&
+            typeof state.pinnedContextAnchor.pairIdx === 'number'
+          ? state.pinnedContextAnchor.pairIdx
+          : null;
+
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i];
         if (r.status !== 'equal') {
           keepRow[i] = 1;
         }
-        if (queryLower && rowMatchesQuery(r.cells, queryLower, visibleCols)) {
+        if (
+          (queryLower && rowMatchesQuery(r.cells, queryLower, visibleCols)) ||
+          (pinnedPairIdx !== null && r.pairIndex === pinnedPairIdx)
+        ) {
           const from = Math.max(0, i - TABLE_LOCATE_CTX);
           const to = Math.min(rows.length - 1, i + TABLE_LOCATE_CTX);
           for (let k = from; k <= to; k++) {
@@ -1497,14 +1777,14 @@
       );
     }
 
-    function renderEmbeddedTableUnified(tblDiff, forceAllRows) {
+    function renderEmbeddedTableUnified(tblDiff, forceAllRows, pinnedPairIdx) {
       const widths = computeColumnWidths(tblDiff, tblDiff.columns);
-      return `<div class="embedded-table-wrap">${buildTableHtml(tblDiff, tblDiff.columns, widths, 'unified', q, false, forceAllRows)}</div>`;
+      return `<div class="embedded-table-wrap">${buildTableHtml(tblDiff, tblDiff.columns, widths, 'unified', q, false, forceAllRows, pinnedPairIdx)}</div>`;
     }
 
-    function renderEmbeddedTableSide(tblDiff, side, forceAllRows) {
+    function renderEmbeddedTableSide(tblDiff, side, forceAllRows, pinnedPairIdx) {
       const widths = computeColumnWidths(tblDiff, tblDiff.columns);
-      return `<div class="embedded-table-wrap">${buildTableHtml(tblDiff, tblDiff.columns, widths, side, q, false, forceAllRows)}</div>`;
+      return `<div class="embedded-table-wrap">${buildTableHtml(tblDiff, tblDiff.columns, widths, side, q, false, forceAllRows, pinnedPairIdx)}</div>`;
     }
 
     function blockTypeClass(item) {
@@ -1516,26 +1796,40 @@
 
     const items = docDiff.items;
     const keepBlock = new Uint8Array(items.length);
+    const pinnedDocItemIdx =
+      state.onlyDiff &&
+      state.pinnedContextAnchor &&
+      state.pinnedContextAnchor.mode === 'document' &&
+      typeof state.pinnedContextAnchor.itemIndex === 'number'
+        ? state.pinnedContextAnchor.itemIndex
+        : null;
+    const pinnedDocPairIdx =
+      pinnedDocItemIdx !== null && typeof state.pinnedContextAnchor.pairIdx === 'number'
+        ? state.pinnedContextAnchor.pairIdx
+        : null;
 
-    if (isFilterMode) {
+    if (isFilterMode && qLower) {
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
         if (state.onlyDiff && item.status === 'equal') continue;
-        if (qLower && !blockMatchesQuery(item, qLower)) continue;
+        if (!blockMatchesQuery(item, qLower)) continue;
         keepBlock[i] = 1;
       }
     } else if (!state.onlyDiff) {
       // Locate mode: keep all blocks visible so surrounding headings, paragraphs & tables remain intact
       keepBlock.fill(1);
     } else {
-      // Locate mode + onlyDiff ON: keep diff blocks + matching blocks + ±1 neighboring context blocks
+      // Locate mode (or empty query) + onlyDiff ON: keep diff blocks + matching/pinned blocks + ±1 neighboring context blocks
       const DOC_LOCATE_CTX = 1;
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
         if (item.status !== 'equal') {
           keepBlock[i] = 1;
         }
-        if (qLower && blockMatchesQuery(item, qLower)) {
+        if (
+          (qLower && blockMatchesQuery(item, qLower)) ||
+          (pinnedDocItemIdx !== null && item.index === pinnedDocItemIdx)
+        ) {
           const from = Math.max(0, i - DOC_LOCATE_CTX);
           const to = Math.min(items.length - 1, i + DOC_LOCATE_CTX);
           for (let k = from; k <= to; k++) {
@@ -1556,13 +1850,19 @@
       const isDiff = item.status !== 'equal';
       const diffAttr = isDiff ? `data-diff-anchor="${item.index}"` : '';
       const forceContextTableRows =
-        !isFilterMode && state.onlyDiff && item.blockType === 'table' && item.status === 'equal' && !blockMatchesQuery(item, qLower);
+        !(isFilterMode && qLower) &&
+        state.onlyDiff &&
+        item.blockType === 'table' &&
+        item.status === 'equal' &&
+        (!qLower || !blockMatchesQuery(item, qLower));
+      const embeddedPinnedPair =
+        pinnedDocItemIdx !== null && item.index === pinnedDocItemIdx ? pinnedDocPairIdx : null;
 
       if (state.layout === 'unified') {
         html += `<div class="doc-block-card doc-row status-${item.status} doc-${item.status}" data-item-index="${item.index}" ${diffAttr}>`;
         if (item.blockType === 'table') {
           html += `<div class="block-meta-tag"><span>内嵌表格</span><span>修改单元格: ${item.tableDiff.stats.modifiedCells}</span></div>`;
-          html += renderEmbeddedTableUnified(item.tableDiff, forceContextTableRows);
+          html += renderEmbeddedTableUnified(item.tableDiff, forceContextTableRows, embeddedPinnedPair);
         } else {
           const cls = blockTypeClass(item);
           const bodyHtml =
@@ -1581,12 +1881,12 @@
           html += `<div class="doc-block-card ${leftCardCls}">${
             item.status === 'added'
               ? '<span style="color:var(--text-muted)">（旧版无此表格）</span>'
-              : renderEmbeddedTableSide(item.tableDiff, 'left', forceContextTableRows)
+              : renderEmbeddedTableSide(item.tableDiff, 'left', forceContextTableRows, embeddedPinnedPair)
           }</div>`;
           html += `<div class="doc-block-card ${rightCardCls}">${
             item.status === 'removed'
               ? '<span style="color:var(--text-muted)">（新版已删除此表格）</span>'
-              : renderEmbeddedTableSide(item.tableDiff, 'right', forceContextTableRows)
+              : renderEmbeddedTableSide(item.tableDiff, 'right', forceContextTableRows, embeddedPinnedPair)
           }</div>`;
         } else {
           const cls = blockTypeClass(item);
@@ -1638,6 +1938,14 @@
       );
     }
 
+    const pinnedTextIdx =
+      state.onlyDiff &&
+      state.pinnedContextAnchor &&
+      state.pinnedContextAnchor.mode === 'text' &&
+      typeof state.pinnedContextAnchor.itemIndex === 'number'
+        ? state.pinnedContextAnchor.itemIndex
+        : null;
+
     // Determine visible flags across Locate vs Filter modes and onlyDiff
     const keep = new Uint8Array(rows.length);
     if (isFilterMode && qLower) {
@@ -1650,10 +1958,14 @@
       // Locate mode without onlyDiff: 100% of file lines visible in full context
       keep.fill(1);
     } else {
-      // Locate mode (or empty query) with onlyDiff: keep ±CONTEXT around BOTH diff lines AND search-matching lines
+      // Locate mode (or empty query) with onlyDiff: keep ±CONTEXT around diff lines, search-matching lines, and pinned anchor
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i];
-        if (r.status !== 'equal' || (qLower && textRowMatches(r))) {
+        if (
+          r.status !== 'equal' ||
+          (qLower && textRowMatches(r)) ||
+          (pinnedTextIdx !== null && r.index === pinnedTextIdx)
+        ) {
           const from = Math.max(0, i - CONTEXT);
           const to = Math.min(rows.length - 1, i + CONTEXT);
           for (let k = from; k <= to; k++) keep[k] = 1;
@@ -1703,6 +2015,7 @@
     el.diffRenderRoot.querySelectorAll('tr[data-expand-hunk]').forEach((banner) => {
       banner.addEventListener('click', () => {
         const prevHitIdx = getActiveSearchHitIndex();
+        const anchor = !state.searchQuery ? captureViewportAnchor() : null;
         const h = parseInt(banner.getAttribute('data-expand-hunk'), 10);
         state.expandedHunks.add(h);
         renderTextLineView(textDiff);
@@ -1712,6 +2025,7 @@
           autoFocusFirst: false,
           preserveHitIndex: prevHitIdx,
         });
+        if (anchor) restoreViewportAnchor(anchor);
       });
     });
   }
@@ -1792,6 +2106,8 @@
           state.activeSheetIndex = idx;
           state.customColWidths.clear();
           state.keyColValue = 'auto';
+          state.pinnedContextAnchor = null;
+          lastSearchOriginAnchor = null;
           recomputeAndRender(false, false, { autoFocusFirst: Boolean(state.searchQuery) });
         }
       });
@@ -1948,6 +2264,8 @@
         state.activeSheetIndex = sheetIdx;
         state.customColWidths.clear();
         state.keyColValue = 'auto';
+        state.pinnedContextAnchor = null;
+        lastSearchOriginAnchor = null;
         recomputeAndRender(false, false, { autoFocusFirst: true });
       },
       onPaneVisibilityChange() {
@@ -1974,7 +2292,22 @@
   function recomputeAndRender(recomputeAllSheets, shouldRecordHistory, searchNavOpts) {
     if (!state.leftDoc || !state.rightDoc) return;
 
+    const opts = searchNavOpts || {};
     const prevActiveHitIdx = getActiveSearchHitIndex();
+    const explicitAnchor =
+      opts.preserveViewportAnchor && typeof opts.preserveViewportAnchor === 'object'
+        ? opts.preserveViewportAnchor
+        : null;
+    const explicitZeroHitAnchor =
+      opts.fallbackAnchorOnZeroHits && typeof opts.fallbackAnchorOnZeroHits === 'object'
+        ? opts.fallbackAnchorOnZeroHits
+        : null;
+    const capturedAnchor =
+      explicitAnchor ||
+      explicitZeroHitAnchor ||
+      (opts.preserveViewport || opts.fallbackAnchorOnZeroHits === true
+        ? captureViewportAnchor()
+        : null);
 
     el.welcomeState.classList.add('hidden');
     el.diffRenderRoot.classList.remove('hidden');
@@ -2042,11 +2375,35 @@
     }
 
     refreshSearchNavigator(
-      searchNavOpts || {
-        autoFocusFirst: false,
-        preserveHitIndex: prevActiveHitIdx,
-      }
+      searchNavOpts
+        ? {
+            autoFocusFirst: Boolean(opts.autoFocusFirst),
+            preserveHitIndex: opts.preserveHitIndex,
+          }
+        : {
+            autoFocusFirst: false,
+            preserveHitIndex: prevActiveHitIdx,
+          }
     );
+
+    // Restore element-relative viewport anchor AFTER refreshSearchNavigator (which closes/opens
+    // the 288px #searchNavSidebar and triggers row-height / fit-width reflow).
+    let shouldRestoreAnchor = Boolean(explicitAnchor || opts.preserveViewport);
+    if (!shouldRestoreAnchor && opts.fallbackAnchorOnZeroHits && state.searchQuery) {
+      const navSt =
+        global.SearchNavigator && typeof global.SearchNavigator.getState === 'function'
+          ? global.SearchNavigator.getState()
+          : null;
+      const totalHits = navSt
+        ? navSt.totalHits
+        : el.diffRenderRoot.querySelectorAll('mark.kw-hit').length;
+      if (totalHits === 0) {
+        shouldRestoreAnchor = true;
+      }
+    }
+    if (shouldRestoreAnchor && capturedAnchor) {
+      restoreViewportAnchor(capturedAnchor);
+    }
 
     if (shouldRecordHistory && global.HistoryStore && state.currentResult) {
       global.HistoryStore.recordComparison(state.leftDoc, state.rightDoc, state.currentResult, {
@@ -2211,6 +2568,8 @@
     state.sheetColConfigs.clear();
     state.keyColValue = 'auto';
     state.expandedHunks.clear();
+    state.pinnedContextAnchor = null;
+    lastSearchOriginAnchor = null;
 
     if (meta && meta.prefs) {
       if (meta.prefs.colConfigs) {
@@ -2257,6 +2616,8 @@
   }
 
   function showHomeView() {
+    state.pinnedContextAnchor = null;
+    lastSearchOriginAnchor = null;
     el.diffRenderRoot.classList.add('hidden');
     el.outlineSidebar.classList.add('hidden');
     if (el.searchNavSidebar) el.searchNavSidebar.classList.add('hidden');
@@ -2550,6 +2911,8 @@ html, body { overflow: auto !important; height: auto !important; }
       state.leftDoc = state.rightDoc;
       state.rightDoc = tmp;
       state.sheetColConfigs.clear();
+      state.pinnedContextAnchor = null;
+      lastSearchOriginAnchor = null;
       updateSlotUI('left', state.leftDoc);
       updateSlotUI('right', state.rightDoc);
       if (state.leftDoc && state.rightDoc) {
@@ -2566,7 +2929,10 @@ html, body { overflow: auto !important; height: auto !important; }
         el.layoutSegmented.querySelectorAll('button').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
         state.customColWidths.clear();
-        recomputeAndRender(false);
+        recomputeAndRender(false, false, {
+          preserveViewport: !state.searchQuery,
+          preserveHitIndex: getActiveSearchHitIndex(),
+        });
       });
     });
 
@@ -2576,6 +2942,8 @@ html, body { overflow: auto !important; height: auto !important; }
         const next = btn.getAttribute('data-docview');
         if (next === state.docView) return;
         state.docView = next;
+        state.pinnedContextAnchor = null;
+        lastSearchOriginAnchor = null;
         el.docViewSegmented.querySelectorAll('button').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
         recomputeAndRender(false);
@@ -2610,7 +2978,22 @@ html, body { overflow: auto !important; height: auto !important; }
           }
           return;
         }
-        recomputeAndRender(Boolean(requiresFullRecompute));
+        if (prop === 'onlyDiff') {
+          state.pinnedContextAnchor = null;
+        }
+        const preserveView =
+          !state.searchQuery &&
+          (prop === 'onlyDiff' ||
+            prop === 'hideSameCols' ||
+            prop === 'ignoreWhitespace' ||
+            prop === 'prettyJson');
+        recomputeAndRender(
+          Boolean(requiresFullRecompute),
+          false,
+          preserveView
+            ? { preserveViewport: true }
+            : { preserveHitIndex: getActiveSearchHitIndex() }
+        );
       });
     }
 
@@ -2630,7 +3013,13 @@ html, body { overflow: auto !important; height: auto !important; }
     el.colWidthPreset.addEventListener('change', () => {
       state.colWidthPreset = el.colWidthPreset.value;
       state.customColWidths.clear();
-      recomputeAndRender(false);
+      recomputeAndRender(
+        false,
+        false,
+        !state.searchQuery
+          ? { preserveViewport: true }
+          : { preserveHitIndex: getActiveSearchHitIndex() }
+      );
     });
 
     // Column Manager Popover & Header Context Menu Global Dismissal
@@ -2676,22 +3065,65 @@ html, body { overflow: auto !important; height: auto !important; }
 
     let searchTimer = 0;
     function applySearchQueryImmediate() {
-      if (searchTimer) {
-        clearTimeout(searchTimer);
-        searchTimer = 0;
-      }
+      clearTimeout(searchTimer);
+      searchTimer = 0;
+
+      const prevQ = state.searchQuery;
       const nextQ = el.searchInput ? el.searchInput.value.trim() : '';
-      if (nextQ !== state.searchQuery) {
-        state.searchQuery = nextQ;
+      if (nextQ === prevQ) {
+        return false;
+      }
+
+      const preSearchAnchor = state.leftDoc && state.rightDoc ? captureViewportAnchor() : null;
+      const effectiveAnchor =
+        preSearchAnchor && preSearchAnchor.attrName ? preSearchAnchor : lastSearchOriginAnchor;
+
+      // Case 1: Clearing search (prevQ !== '' && nextQ === '') in Locate or Filter mode
+      if (nextQ === '') {
+        if (
+          state.onlyDiff &&
+          effectiveAnchor &&
+          (effectiveAnchor.pairIdx != null || effectiveAnchor.itemIndex != null)
+        ) {
+          state.pinnedContextAnchor = {
+            mode: resolveComparisonMode(),
+            sheetIdx: state.activeSheetIndex,
+            pairIdx: effectiveAnchor.pairIdx,
+            itemIndex: effectiveAnchor.itemIndex,
+          };
+        } else {
+          state.pinnedContextAnchor = null;
+        }
+        lastSearchOriginAnchor = null;
+        state.searchQuery = '';
         state.expandedHunks.clear();
         if (state.leftDoc && state.rightDoc) {
-          recomputeAndRender(false, false, { autoFocusFirst: true });
+          recomputeAndRender(false, false, {
+            autoFocusFirst: false,
+            preserveViewportAnchor: effectiveAnchor || preSearchAnchor,
+          });
         } else {
-          refreshSearchNavigator({ autoFocusFirst: true });
+          refreshSearchNavigator({ autoFocusFirst: false });
         }
         return true;
       }
-      return false;
+
+      // Case 2: Non-empty search query (preserve viewport if 0 hits on active view)
+      if (preSearchAnchor && preSearchAnchor.attrName) {
+        lastSearchOriginAnchor = preSearchAnchor;
+      }
+      state.pinnedContextAnchor = null;
+      state.searchQuery = nextQ;
+      state.expandedHunks.clear();
+      if (state.leftDoc && state.rightDoc) {
+        recomputeAndRender(false, false, {
+          autoFocusFirst: true,
+          fallbackAnchorOnZeroHits: effectiveAnchor || preSearchAnchor,
+        });
+      } else {
+        refreshSearchNavigator({ autoFocusFirst: true });
+      }
+      return true;
     }
     pendingSearchFlushFn = applySearchQueryImmediate;
 
@@ -2704,14 +3136,21 @@ html, body { overflow: auto !important; height: auto !important; }
           state.searchMode = nextMode;
           syncSearchModeUI();
           if (state.leftDoc && state.rightDoc) {
-            if (nextMode === 'locate' && prevHitIdx != null) {
+            if (!state.searchQuery) {
+              recomputeAndRender(false, false, {
+                autoFocusFirst: false,
+                preserveViewport: true,
+              });
+            } else if (nextMode === 'locate' && prevHitIdx != null) {
               recomputeAndRender(false, false, {
                 autoFocusFirst: false,
                 preserveHitIndex: prevHitIdx,
+                fallbackAnchorOnZeroHits: true,
               });
             } else {
               recomputeAndRender(false, false, {
-                autoFocusFirst: Boolean(state.searchQuery),
+                autoFocusFirst: true,
+                fallbackAnchorOnZeroHits: true,
               });
             }
           } else {
@@ -3038,6 +3477,8 @@ html, body { overflow: auto !important; height: auto !important; }
       state.activeSheetIndex = 0;
       state.customColWidths.clear();
       state.sheetColConfigs.clear();
+      state.pinnedContextAnchor = null;
+      lastSearchOriginAnchor = null;
       closePasteModal();
       recomputeAndRender(true, true, { autoFocusFirst: Boolean(state.searchQuery) });
     });
@@ -3164,6 +3605,8 @@ html, body { overflow: auto !important; height: auto !important; }
         state.sheetColConfigs.clear();
         state.keyColValue = 'auto';
         state.expandedHunks.clear();
+        state.pinnedContextAnchor = null;
+        lastSearchOriginAnchor = null;
         if (state.leftDoc && state.rightDoc) {
           recomputeAndRender(true, true, { autoFocusFirst: Boolean(state.searchQuery) });
         }
@@ -3186,6 +3629,8 @@ html, body { overflow: auto !important; height: auto !important; }
           state.sheetColConfigs.clear();
           state.keyColValue = 'auto';
           state.expandedHunks.clear();
+          state.pinnedContextAnchor = null;
+          lastSearchOriginAnchor = null;
         } else if (docA.sheets || docB.sheets) {
           const maxSh = Math.max((docA.sheets || []).length, (docB.sheets || []).length);
           state.activeSheetIndex = Math.min(prevSheet, Math.max(0, maxSh - 1));
@@ -3194,7 +3639,14 @@ html, body { overflow: auto !important; height: auto !important; }
         recomputeAndRender(
           true,
           true,
-          preserveViewPosition ? undefined : { autoFocusFirst: Boolean(state.searchQuery) }
+          preserveViewPosition
+            ? {
+                preserveViewport: !state.searchQuery,
+                fallbackAnchorOnZeroHits: true,
+                autoFocusFirst: false,
+                preserveHitIndex: getActiveSearchHitIndex(),
+              }
+            : { autoFocusFirst: Boolean(state.searchQuery) }
         );
       } catch (err) {
         alert(`文件解析失败：\n${err.message || err}`);
