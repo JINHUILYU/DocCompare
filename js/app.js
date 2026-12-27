@@ -36,6 +36,7 @@
     lastTableNaturalWidth: 0,
     showMinimap: true,
     sheetColConfigs: new Map(), // sheetIdx -> { order: number[], hidden: Set<number> }
+    gotoSide: 'right', // 'right' | 'left'
   };
 
   // DOM References
@@ -130,6 +131,15 @@
     colShowAllBtn: document.getElementById('colShowAllBtn'),
     colResetOrderBtn: document.getElementById('colResetOrderBtn'),
     colContextMenu: document.getElementById('colContextMenu'),
+    gotoLineAnchor: document.getElementById('gotoLineAnchor'),
+    gotoLineBtn: document.getElementById('gotoLineBtn'),
+    gotoLinePopover: document.getElementById('gotoLinePopover'),
+    gotoPopoverTitle: document.getElementById('gotoPopoverTitle'),
+    gotoSideSegmented: document.getElementById('gotoSideSegmented'),
+    gotoRangeHint: document.getElementById('gotoRangeHint'),
+    gotoLineInput: document.getElementById('gotoLineInput'),
+    gotoConfirmBtn: document.getElementById('gotoConfirmBtn'),
+    gotoFeedback: document.getElementById('gotoFeedback'),
   };
 
   function escapeHtml(str) {
@@ -1271,6 +1281,7 @@
 
   function openColContextMenu(clientX, clientY, col, tableDiff, visibleCols) {
     if (!el.colContextMenu) return;
+    closeGotoLinePopover();
     const cfg = getActiveSheetColConfig(tableDiff);
     const visKeys = visibleCols.map((c) => c.colKey);
     const visIdx = visKeys.indexOf(col.colKey);
@@ -1327,6 +1338,15 @@
   }
 
   function bindColumnHeaderInteractions(rootContainer, tableDiff, visibleCols) {
+    // 0. Click '#' corner header (th.rownum-col) to open Go-to-Row popover
+    rootContainer.querySelectorAll('th.rownum-col').forEach((th) => {
+      th.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openGotoLinePopover();
+      });
+    });
+
     // 1. Quick hide '✕' button on column header
     rootContainer.querySelectorAll('.col-hide-btn').forEach((btn) => {
       btn.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -1482,7 +1502,9 @@
     }
     colgroup += '</colgroup>';
 
-    let thead = `<thead><tr data-sync-row="head"><th class="rownum-col col-rownum">#</th>`;
+    const rnTitleAttr = allowColOps ? ' title="点击跳转到指定行"' : '';
+    const theadStyleAttr = allowColOps ? ' style="position:sticky;top:0;z-index:6;"' : '';
+    let thead = `<thead${theadStyleAttr}><tr data-sync-row="head"><th class="rownum-col col-rownum"${rnTitleAttr}>#</th>`;
     for (const col of visibleCols) {
       const dot = col.hasDiff ? '<span class="col-diff-dot" title="该列存在差异"></span>' : '';
       const statusBadge =
@@ -2167,6 +2189,840 @@
     updateDiffNavUI();
   }
 
+  // =========================================================
+  // Go to Specified Row / Line / Excel Cell / Document Block (⌘L / Ctrl+L)
+  // =========================================================
+  function syncGotoSideUI() {
+    if (!el.gotoSideSegmented) return;
+    el.gotoSideSegmented.querySelectorAll('button[data-goto-side]').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-goto-side') === state.gotoSide);
+    });
+  }
+
+  function setGotoFeedback(msg, isWarn) {
+    if (!el.gotoFeedback) return;
+    if (!msg) {
+      el.gotoFeedback.textContent = '';
+      el.gotoFeedback.classList.add('hidden');
+      el.gotoFeedback.classList.remove('is-warn');
+      return;
+    }
+    el.gotoFeedback.textContent = msg;
+    el.gotoFeedback.classList.toggle('is-warn', Boolean(isWarn));
+    el.gotoFeedback.classList.remove('hidden');
+  }
+
+  function updateGotoPopoverMeta() {
+    const mode = resolveComparisonMode();
+    const res = state.currentResult;
+    if (!mode || !res) return;
+
+    syncGotoSideUI();
+
+    if (mode === 'table') {
+      if (el.gotoPopoverTitle) el.gotoPopoverTitle.textContent = '跳转到指定行 / 单元格';
+      if (el.gotoSideSegmented) el.gotoSideSegmented.classList.remove('hidden');
+      if (el.gotoLineInput) {
+        el.gotoLineInput.placeholder = '行号或单元格 (如 45、C45、L45)...';
+      }
+      let minA = Infinity;
+      let maxA = -Infinity;
+      let minB = Infinity;
+      let maxB = -Infinity;
+      for (const r of res.rows || []) {
+        if (typeof r.rowNumA === 'number') {
+          if (r.rowNumA < minA) minA = r.rowNumA;
+          if (r.rowNumA > maxA) maxA = r.rowNumA;
+        }
+        if (typeof r.rowNumB === 'number') {
+          if (r.rowNumB < minB) minB = r.rowNumB;
+          if (r.rowNumB > maxB) maxB = r.rowNumB;
+        }
+      }
+      const rangeB = Number.isFinite(minB) ? `${minB}~${maxB} 行` : '无数据行';
+      const rangeA = Number.isFinite(minA) ? `${minA}~${maxA} 行` : '无数据行';
+      if (el.gotoRangeHint) {
+        el.gotoRangeHint.textContent = `当前表行号：右侧 ${rangeB} · 左侧 ${rangeA}（支持 C45 定位列）`;
+      }
+    } else if (mode === 'text') {
+      if (el.gotoPopoverTitle) el.gotoPopoverTitle.textContent = '跳转到指定行';
+      if (el.gotoSideSegmented) el.gotoSideSegmented.classList.remove('hidden');
+      if (el.gotoLineInput) {
+        el.gotoLineInput.placeholder = '输入行号 (如 120、L120、R120)...';
+      }
+      let maxA = 0;
+      let maxB = 0;
+      for (const r of res.rows || []) {
+        if (typeof r.lineA === 'number' && r.lineA > maxA) maxA = r.lineA;
+        if (typeof r.lineB === 'number' && r.lineB > maxB) maxB = r.lineB;
+      }
+      const rangeB = maxB > 0 ? `1~${maxB} 行` : '0 行';
+      const rangeA = maxA > 0 ? `1~${maxA} 行` : '0 行';
+      if (el.gotoRangeHint) {
+        el.gotoRangeHint.textContent = `代码/文本行号：右侧 ${rangeB} · 左侧 ${rangeA}`;
+      }
+    } else if (mode === 'document') {
+      const totalItems = (res.items && res.items.length) || 0;
+      const upper = Math.max(1, totalItems);
+      if (el.gotoPopoverTitle) el.gotoPopoverTitle.textContent = '跳转到段落 / 内容块';
+      if (el.gotoSideSegmented) el.gotoSideSegmented.classList.add('hidden');
+      if (el.gotoLineInput) {
+        el.gotoLineInput.placeholder = `输入段落/块序号 (1 ~ ${upper})...`;
+      }
+      if (el.gotoRangeHint) {
+        el.gotoRangeHint.textContent = `共 ${totalItems} 个结构化段落/表格块（输入 1~${upper}）`;
+      }
+    }
+  }
+
+  function closeGotoLinePopover() {
+    if (el.gotoLinePopover) el.gotoLinePopover.classList.add('hidden');
+    if (el.gotoLineBtn) el.gotoLineBtn.classList.remove('active');
+    setGotoFeedback('', false);
+  }
+
+  function openGotoLinePopover() {
+    if (
+      !el.gotoLinePopover ||
+      !state.leftDoc ||
+      !state.rightDoc ||
+      !state.currentResult ||
+      el.diffRenderRoot.classList.contains('hidden')
+    ) {
+      return;
+    }
+    const pasteOpen = el.pasteModal && !el.pasteModal.classList.contains('hidden');
+    const historyOpen = el.historyModal && !el.historyModal.classList.contains('hidden');
+    if (pasteOpen || historyOpen) return;
+
+    if (el.colManagerPopover) el.colManagerPopover.classList.add('hidden');
+    closeColContextMenu();
+
+    updateGotoPopoverMeta();
+    setGotoFeedback('', false);
+    el.gotoLinePopover.classList.remove('hidden');
+    if (el.gotoLineBtn) el.gotoLineBtn.classList.add('active');
+    if (el.gotoLineInput) {
+      el.gotoLineInput.focus();
+      el.gotoLineInput.select();
+    }
+  }
+
+  function toggleGotoLinePopover() {
+    if (!el.gotoLinePopover) return;
+    if (el.gotoLinePopover.classList.contains('hidden')) {
+      openGotoLinePopover();
+    } else {
+      closeGotoLinePopover();
+    }
+  }
+
+  function normalizeGotoRaw(raw) {
+    if (raw == null) return '';
+    return String(raw)
+      .replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+      .replace(/\u3000/g, ' ');
+  }
+
+  function parseGotoInput(raw) {
+    const mode = resolveComparisonMode();
+    const res = state.currentResult;
+    const trimmed = normalizeGotoRaw(raw).trim();
+    if (!trimmed) {
+      return { valid: false, message: '请输入有效的正整数行号' };
+    }
+
+    let sideOverride = null;
+    let rest = trimmed;
+
+    // 1. Explicit Chinese side prefix ("左45", "右45", "左C45", "右:120") or colon-separated L:/R: ("L:45", "R:45", "L:C45")
+    const cnPrefixMatch = /^(左|右)\s*[:：\-]?\s*(.+)$/.exec(rest);
+    if (cnPrefixMatch) {
+      sideOverride = cnPrefixMatch[1] === '左' ? 'left' : 'right';
+      rest = cnPrefixMatch[2].trim();
+    } else {
+      const colonSideMatch = /^(left|right|[lrLR])\s*[:：]\s*(.+)$/i.exec(rest);
+      if (colonSideMatch) {
+        sideOverride = colonSideMatch[1].toLowerCase().startsWith('l') ? 'left' : 'right';
+        rest = colonSideMatch[2].trim();
+      }
+    }
+
+    // 2. Pure positive integer (supports "#45", "第45行", "第 12 段", "45")
+    const pureNumMatch = /^(?:#|第)?\s*(\d+)\s*[行段块节]?$/.exec(rest);
+    if (pureNumMatch) {
+      const num = parseInt(pureNumMatch[1], 10);
+      if (!Number.isFinite(num) || num <= 0) {
+        return { valid: false, message: '请输入有效的正整数行号' };
+      }
+      return { valid: true, rowNum: num, colLetter: null, sideOverride };
+    }
+
+    // 3. Mode-aware letter + number or row:col patterns
+    if (mode === 'table' && res && Array.isArray(res.columns)) {
+      const colSet = new Set(res.columns.map((c) => String(c.letter || '').toUpperCase()));
+      const firstCol = res.columns[0] ? res.columns[0].letter : 'A';
+      const lastCol = res.columns[res.columns.length - 1]
+        ? res.columns[res.columns.length - 1].letter
+        : firstCol;
+
+      // Pattern A: "C45", "AA120", "L45", "R45"
+      const cellMatch = /^([A-Za-z]{1,3})\s*(\d+)$/.exec(rest);
+      if (cellMatch) {
+        const letters = cellMatch[1].toUpperCase();
+        const num = parseInt(cellMatch[2], 10);
+        if (!Number.isFinite(num) || num <= 0) {
+          return { valid: false, message: '请输入有效的正整数行号' };
+        }
+        if (colSet.has(letters)) {
+          return { valid: true, rowNum: num, colLetter: letters, sideOverride };
+        }
+        if (sideOverride === null && (letters === 'L' || letters === 'R')) {
+          return {
+            valid: true,
+            rowNum: num,
+            colLetter: null,
+            sideOverride: letters === 'L' ? 'left' : 'right',
+          };
+        }
+        return {
+          valid: false,
+          message: `当前表格不存在 ${letters} 列（可用列 ${firstCol}~${lastCol}）`,
+        };
+      }
+
+      // Pattern B: "45:C" or "45,C"
+      const rowColMatch = /^(\d+)\s*[:：,]\s*([A-Za-z]{1,3})$/.exec(rest);
+      if (rowColMatch) {
+        const num = parseInt(rowColMatch[1], 10);
+        const letters = rowColMatch[2].toUpperCase();
+        if (!Number.isFinite(num) || num <= 0) {
+          return { valid: false, message: '请输入有效的正整数行号' };
+        }
+        if (colSet.has(letters)) {
+          return { valid: true, rowNum: num, colLetter: letters, sideOverride };
+        }
+        return {
+          valid: false,
+          message: `当前表格不存在 ${letters} 列（可用列 ${firstCol}~${lastCol}）`,
+        };
+      }
+    } else if (mode === 'text' || mode === 'document') {
+      // In text/document mode (no Excel columns), L120 / R120 always denotes Left / Right side
+      const lrMatch = /^([LlRr])\s*(\d+)$/.exec(rest);
+      if (lrMatch) {
+        const num = parseInt(lrMatch[2], 10);
+        if (!Number.isFinite(num) || num <= 0) {
+          return { valid: false, message: '请输入有效的正整数行号' };
+        }
+        return {
+          valid: true,
+          rowNum: num,
+          colLetter: null,
+          sideOverride: sideOverride || (lrMatch[1].toUpperCase() === 'L' ? 'left' : 'right'),
+        };
+      }
+    }
+
+    return { valid: false, message: '请输入有效的正整数行号' };
+  }
+
+  function clearGotoHighlights() {
+    if (!el.diffRenderRoot) return;
+    el.diffRenderRoot.querySelectorAll('.goto-target-active').forEach((node) => {
+      node.classList.remove('goto-target-active');
+    });
+    el.diffRenderRoot.querySelectorAll('.goto-cell-active').forEach((node) => {
+      node.classList.remove('goto-cell-active');
+    });
+  }
+
+  let gotoLockRaf = 0;
+
+  function dismissGotoPopoverBeforeScroll() {
+    if (el.gotoLineInput && document.activeElement === el.gotoLineInput) {
+      el.gotoLineInput.blur();
+    }
+    closeGotoLinePopover();
+  }
+
+  function scrollTargetToFirstRow(opts) {
+    const {
+      mode,
+      primaryPane,
+      siblingPane,
+      anchorEl,
+      targetCellEl,
+      isHeaderRow,
+    } = opts || {};
+    if (!primaryPane) return;
+
+    if (gotoLockRaf) {
+      cancelAnimationFrame(gotoLockRaf);
+      gotoLockRaf = 0;
+    }
+
+    if (mode === 'table') {
+      // Never inject artificial bottom padding; ensure any stale inline paddingBottom is cleared
+      if (primaryPane.style.paddingBottom) primaryPane.style.paddingBottom = '';
+      if (siblingPane && siblingPane.style.paddingBottom) siblingPane.style.paddingBottom = '';
+
+      let targetTop = 0;
+      if (!isHeaderRow && anchorEl) {
+        const thead = primaryPane.querySelector('table.diff-grid > thead');
+        const stickyTopH = thead ? thead.getBoundingClientRect().height : 0;
+        const pRect = primaryPane.getBoundingClientRect();
+        const rRect = anchorEl.getBoundingClientRect();
+        const rawDesiredTop = primaryPane.scrollTop + (rRect.top - pRect.top) - stickyTopH;
+        const naturalMaxTop = Math.max(0, primaryPane.scrollHeight - primaryPane.clientHeight);
+        targetTop = Math.max(0, Math.min(naturalMaxTop, Math.round(rawDesiredTop)));
+      }
+
+      let targetLeft = primaryPane.scrollLeft;
+      if (targetCellEl) {
+        const maxScrollLeft = Math.max(0, primaryPane.scrollWidth - primaryPane.clientWidth);
+        if (maxScrollLeft > 2) {
+          const cellOwnerPane =
+            targetCellEl.closest('#splitLeftPane, #splitRightPane, #unifiedScrollContainer') ||
+            primaryPane;
+          const rnCol = cellOwnerPane.querySelector('.rownum-col, .col-rownum');
+          const stickyLeftW = rnCol
+            ? rnCol.getBoundingClientRect().width || rnCol.offsetWidth || 52
+            : 0;
+          const usableW = Math.max(60, primaryPane.clientWidth - stickyLeftW);
+          const ownerRect = cellOwnerPane.getBoundingClientRect();
+          const cRect = targetCellEl.getBoundingClientRect();
+          const cellLeftInTable = cRect.left - ownerRect.left + cellOwnerPane.scrollLeft;
+          const desiredLeft =
+            cRect.width > usableW
+              ? cellLeftInTable - stickyLeftW - 8
+              : cellLeftInTable + cRect.width / 2 - (stickyLeftW + usableW / 2);
+          targetLeft = Math.max(0, Math.min(maxScrollLeft, Math.round(desiredLeft)));
+        } else {
+          targetLeft = 0;
+        }
+      }
+
+      // Synchronous, race-free dual-pane scroll assignment (clamped naturally, no smooth race)
+      primaryPane.scrollTop = targetTop;
+      primaryPane.scrollLeft = targetLeft;
+      if (siblingPane) {
+        siblingPane.scrollTop = targetTop;
+        siblingPane.scrollLeft = targetLeft;
+      }
+
+      // Post-paint 1px precision lock strictly clamped within [0, liveMaxTop]
+      gotoLockRaf = requestAnimationFrame(() => {
+        gotoLockRaf = 0;
+        if (!primaryPane.isConnected) return;
+        if (!isHeaderRow && anchorEl && anchorEl.isConnected) {
+          const liveThead = primaryPane.querySelector('table.diff-grid > thead');
+          const liveStickyH = liveThead ? liveThead.getBoundingClientRect().height : 0;
+          const liveMaxTop = Math.max(0, primaryPane.scrollHeight - primaryPane.clientHeight);
+          const drift =
+            anchorEl.getBoundingClientRect().top -
+            primaryPane.getBoundingClientRect().top -
+            liveStickyH;
+          const nextTop = Math.max(
+            0,
+            Math.min(liveMaxTop, primaryPane.scrollTop + Math.round(drift))
+          );
+          if (nextTop !== primaryPane.scrollTop) {
+            primaryPane.scrollTop = nextTop;
+          }
+        }
+        if (siblingPane && siblingPane.isConnected) {
+          const sibMaxTop = Math.max(0, siblingPane.scrollHeight - siblingPane.clientHeight);
+          siblingPane.scrollTop = Math.max(0, Math.min(sibMaxTop, primaryPane.scrollTop));
+          siblingPane.scrollLeft = primaryPane.scrollLeft;
+        }
+        if (global.DiffMinimap) {
+          global.DiffMinimap.scheduleRedraw();
+        }
+      });
+      return;
+    }
+
+    if (mode === 'text') {
+      const scrollEl = primaryPane;
+      if (scrollEl.style.paddingBottom) scrollEl.style.paddingBottom = '';
+      if (!anchorEl) return;
+
+      const sRect = scrollEl.getBoundingClientRect();
+      const rRect = anchorEl.getBoundingClientRect();
+      const rawDesiredTop = scrollEl.scrollTop + (rRect.top - sRect.top);
+      const naturalMaxTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+      const targetTop = Math.max(0, Math.min(naturalMaxTop, Math.round(rawDesiredTop)));
+
+      scrollEl.scrollTop = targetTop;
+
+      gotoLockRaf = requestAnimationFrame(() => {
+        gotoLockRaf = 0;
+        if (!scrollEl.isConnected || !anchorEl || !anchorEl.isConnected) return;
+        const liveMaxTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+        const drift = anchorEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
+        const nextTop = Math.max(
+          0,
+          Math.min(liveMaxTop, scrollEl.scrollTop + Math.round(drift))
+        );
+        if (nextTop !== scrollEl.scrollTop) {
+          scrollEl.scrollTop = nextTop;
+        }
+        if (global.DiffMinimap) {
+          global.DiffMinimap.scheduleRedraw();
+        }
+      });
+      return;
+    }
+
+    if (mode === 'document') {
+      const scrollEl = primaryPane;
+      if (scrollEl.style.paddingBottom) scrollEl.style.paddingBottom = '';
+      if (!anchorEl) return;
+
+      const topMargin = 6;
+      const sRect = scrollEl.getBoundingClientRect();
+      const rRect = anchorEl.getBoundingClientRect();
+      const rawDesiredTop = scrollEl.scrollTop + (rRect.top - sRect.top) - topMargin;
+      const naturalMaxTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+      const targetTop = Math.max(0, Math.min(naturalMaxTop, Math.round(rawDesiredTop)));
+
+      scrollEl.scrollTop = targetTop;
+
+      gotoLockRaf = requestAnimationFrame(() => {
+        gotoLockRaf = 0;
+        if (!scrollEl.isConnected || !anchorEl || !anchorEl.isConnected) return;
+        const liveMaxTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+        const drift =
+          anchorEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top - topMargin;
+        const nextTop = Math.max(
+          0,
+          Math.min(liveMaxTop, scrollEl.scrollTop + Math.round(drift))
+        );
+        if (nextTop !== scrollEl.scrollTop) {
+          scrollEl.scrollTop = nextTop;
+        }
+        if (global.DiffMinimap) {
+          global.DiffMinimap.scheduleRedraw();
+        }
+      });
+    }
+  }
+
+  function executeGotoLine() {
+    if (!state.leftDoc || !state.rightDoc || !state.currentResult) return;
+    const rawVal = el.gotoLineInput ? el.gotoLineInput.value : '';
+    const parsed = parseGotoInput(rawVal);
+    if (!parsed.valid) {
+      setGotoFeedback(parsed.message || '请输入有效的正整数行号', true);
+      if (el.gotoLineInput) {
+        el.gotoLineInput.focus();
+        el.gotoLineInput.select();
+      }
+      return;
+    }
+
+    const mode = resolveComparisonMode();
+    const res = state.currentResult;
+    const targetSide = parsed.sideOverride || state.gotoSide || 'right';
+
+    if (mode === 'table') {
+      const rows = res.rows || [];
+      const colObj = parsed.colLetter
+        ? (res.columns || []).find(
+            (c) => String(c.letter || '').toUpperCase() === parsed.colLetter
+          )
+        : null;
+
+      // Ensure specified column is visible before measuring or jumping
+      let colVisibilityChanged = false;
+      if (colObj) {
+        const cfg = getActiveSheetColConfig(res);
+        if (cfg.hidden.has(colObj.colKey)) {
+          cfg.hidden.delete(colObj.colKey);
+          colVisibilityChanged = true;
+        }
+        if (state.hideSameCols && !colObj.hasDiff) {
+          const colInDom = el.diffRenderRoot.querySelector(
+            `col[data-col-key="${colObj.colKey}"]`
+          );
+          if (!colInDom || colVisibilityChanged) {
+            state.hideSameCols = false;
+            if (el.hideSameColsToggle) el.hideSameColsToggle.checked = false;
+            if (el.hideSameColsChip) el.hideSameColsChip.classList.remove('checked');
+            colVisibilityChanged = true;
+          }
+        }
+      }
+
+      // Special case: Row 1 when hasHeader is true -> scroll cleanly to top header
+      if (state.hasHeader && parsed.rowNum === 1) {
+        dismissGotoPopoverBeforeScroll();
+        if (colVisibilityChanged) {
+          recomputeAndRender(false, false, { autoFocusFirst: false });
+        }
+        if (state.layout === 'split') syncSplitTableRowHeightsNow();
+        clearGotoHighlights();
+
+        const headRows = Array.from(el.diffRenderRoot.querySelectorAll('table.diff-grid > thead > tr'));
+        let primaryHeadCell = null;
+        headRows.forEach((trEl) => {
+          void trEl.offsetWidth;
+          trEl.classList.add('goto-target-active');
+          if (colObj) {
+            const thEl = trEl.querySelector(`th[data-th-col-key="${colObj.colKey}"]`);
+            if (thEl) {
+              void thEl.offsetWidth;
+              thEl.classList.add('goto-cell-active');
+              const ownerPane = trEl.closest('#splitLeftPane, #splitRightPane, #unifiedScrollContainer');
+              if (
+                !primaryHeadCell ||
+                (targetSide === 'right' && ownerPane && ownerPane.id === 'splitRightPane') ||
+                (targetSide === 'left' && ownerPane && ownerPane.id === 'splitLeftPane')
+              ) {
+                primaryHeadCell = thEl;
+              }
+            }
+          }
+        });
+
+        const splitLeft = el.diffRenderRoot.querySelector('#splitLeftPane');
+        const splitRight = el.diffRenderRoot.querySelector('#splitRightPane');
+        const unified = el.diffRenderRoot.querySelector('#unifiedScrollContainer');
+        const primaryPane =
+          splitLeft && splitRight
+            ? targetSide === 'right'
+              ? splitRight
+              : splitLeft
+            : unified || splitLeft;
+        const siblingPane =
+          splitLeft && splitRight
+            ? primaryPane === splitRight
+              ? splitLeft
+              : splitRight
+            : null;
+
+        scrollTargetToFirstRow({
+          mode: 'table',
+          primaryPane,
+          siblingPane,
+          anchorEl: null,
+          targetCellEl: primaryHeadCell,
+          isHeaderRow: true,
+        });
+        if (global.DiffMinimap) global.DiffMinimap.scheduleRedraw();
+        return;
+      }
+
+      if (rows.length === 0) {
+        setGotoFeedback('当前工作表没有可跳转的数据行', true);
+        return;
+      }
+
+      dismissGotoPopoverBeforeScroll();
+
+      const sideProp = targetSide === 'left' ? 'rowNumA' : 'rowNumB';
+      const fallbackProp = targetSide === 'left' ? 'rowNumB' : 'rowNumA';
+      let matchedRow = rows.find((r) => r[sideProp] === parsed.rowNum);
+      if (!matchedRow && !parsed.sideOverride) {
+        let maxSide = -Infinity;
+        for (const r of rows) {
+          const rn = r[sideProp];
+          if (typeof rn === 'number' && rn > maxSide) maxSide = rn;
+        }
+        if (!Number.isFinite(maxSide) || parsed.rowNum > maxSide) {
+          matchedRow = rows.find((r) => r[fallbackProp] === parsed.rowNum) || null;
+        }
+      }
+      if (!matchedRow) {
+        let bestRow = null;
+        let bestDiff = Infinity;
+        for (const r of rows) {
+          const rn = r[sideProp];
+          if (typeof rn !== 'number') continue;
+          const d = Math.abs(rn - parsed.rowNum);
+          if (d < bestDiff) {
+            bestDiff = d;
+            bestRow = r;
+          }
+        }
+        if (!bestRow) {
+          for (const r of rows) {
+            const rn = r[fallbackProp];
+            if (typeof rn !== 'number') continue;
+            const d = Math.abs(rn - parsed.rowNum);
+            if (d < bestDiff) {
+              bestDiff = d;
+              bestRow = r;
+            }
+          }
+        }
+        matchedRow = bestRow || rows[0];
+      }
+
+      const targetPairIdx = matchedRow.pairIndex;
+      const rowInDom = Boolean(
+        el.diffRenderRoot.querySelector(`tr[data-pair-idx="${targetPairIdx}"]`)
+      );
+      let needRerender = colVisibilityChanged;
+
+      if (state.searchMode === 'filter' && state.searchQuery && !rowInDom) {
+        state.searchMode = 'locate';
+        syncSearchModeUI();
+        needRerender = true;
+      }
+      if (state.onlyDiff && (!rowInDom || matchedRow.status === 'equal')) {
+        state.pinnedContextAnchor = {
+          mode: 'table',
+          sheetIdx: state.activeSheetIndex,
+          pairIdx: targetPairIdx,
+          itemIndex: null,
+        };
+        if (!rowInDom) needRerender = true;
+      }
+
+      if (needRerender) {
+        recomputeAndRender(false, false, { autoFocusFirst: false });
+      }
+      if (state.layout === 'split') {
+        syncSplitTableRowHeightsNow();
+      }
+
+      clearGotoHighlights();
+      const targetTrs = Array.from(
+        el.diffRenderRoot.querySelectorAll(`tr[data-pair-idx="${targetPairIdx}"]`)
+      );
+      targetTrs.forEach((trEl) => {
+        void trEl.offsetWidth;
+        trEl.classList.add('goto-target-active');
+      });
+
+      const splitLeft = el.diffRenderRoot.querySelector('#splitLeftPane');
+      const splitRight = el.diffRenderRoot.querySelector('#splitRightPane');
+      const unified = el.diffRenderRoot.querySelector('#unifiedScrollContainer');
+      const primaryPane =
+        splitLeft && splitRight
+          ? targetSide === 'right'
+            ? splitRight
+            : splitLeft
+          : unified || splitLeft;
+      const siblingPane =
+        splitLeft && splitRight
+          ? primaryPane === splitRight
+            ? splitLeft
+            : splitRight
+          : null;
+
+      let primaryCellEl = null;
+      if (colObj) {
+        const matchedCells = [];
+        targetTrs.forEach((trEl) => {
+          const ownerTbl = trEl.closest('table.diff-grid');
+          if (!ownerTbl) return;
+          const visCols = Array.from(ownerTbl.querySelectorAll('colgroup > col[data-col-key]'));
+          const visIdx = visCols.findIndex(
+            (c) => parseInt(c.getAttribute('data-col-key'), 10) === colObj.colKey
+          );
+          if (visIdx !== -1 && trEl.cells && trEl.cells[visIdx + 1]) {
+            matchedCells.push(trEl.cells[visIdx + 1]);
+          }
+        });
+        const nonMissing = matchedCells.filter((td) => !td.classList.contains('cell-missing-row'));
+        const cellsToHighlight = nonMissing.length > 0 ? nonMissing : matchedCells;
+        cellsToHighlight.forEach((td) => {
+          void td.offsetWidth;
+          td.classList.add('goto-cell-active');
+          if (!primaryCellEl || (primaryPane && primaryPane.contains(td))) {
+            primaryCellEl = td;
+          }
+        });
+        if (!primaryCellEl && matchedCells.length > 0) {
+          primaryCellEl =
+            matchedCells.find((td) => primaryPane && primaryPane.contains(td)) || matchedCells[0];
+        }
+      }
+
+      const anchorTr =
+        targetTrs.find((trEl) => primaryPane && primaryPane.contains(trEl)) || targetTrs[0];
+      scrollTargetToFirstRow({
+        mode: 'table',
+        primaryPane,
+        siblingPane,
+        anchorEl: anchorTr,
+        targetCellEl: primaryCellEl,
+        isHeaderRow: false,
+      });
+
+      if (global.DiffMinimap) {
+        if (matchedRow.status !== 'equal') {
+          global.DiffMinimap.setActiveFocusAnchor(String(targetPairIdx));
+        }
+        global.DiffMinimap.scheduleRedraw();
+      }
+      return;
+    }
+
+    if (mode === 'text') {
+      const rows = res.rows || [];
+      if (rows.length === 0) {
+        setGotoFeedback('当前文本没有可跳转的行', true);
+        return;
+      }
+
+      dismissGotoPopoverBeforeScroll();
+
+      const sideProp = targetSide === 'left' ? 'lineA' : 'lineB';
+      const fallbackProp = targetSide === 'left' ? 'lineB' : 'lineA';
+      let matchedRow = rows.find((r) => r[sideProp] === parsed.rowNum);
+      if (!matchedRow && !parsed.sideOverride) {
+        let maxSide = -Infinity;
+        for (const r of rows) {
+          const ln = r[sideProp];
+          if (typeof ln === 'number' && ln > maxSide) maxSide = ln;
+        }
+        if (!Number.isFinite(maxSide) || parsed.rowNum > maxSide) {
+          matchedRow = rows.find((r) => r[fallbackProp] === parsed.rowNum) || null;
+        }
+      }
+      if (!matchedRow) {
+        let bestRow = null;
+        let bestDiff = Infinity;
+        for (const r of rows) {
+          const ln = r[sideProp];
+          if (typeof ln !== 'number') continue;
+          const d = Math.abs(ln - parsed.rowNum);
+          if (d < bestDiff) {
+            bestDiff = d;
+            bestRow = r;
+          }
+        }
+        if (!bestRow) {
+          for (const r of rows) {
+            const ln = r[fallbackProp];
+            if (typeof ln !== 'number') continue;
+            const d = Math.abs(ln - parsed.rowNum);
+            if (d < bestDiff) {
+              bestDiff = d;
+              bestRow = r;
+            }
+          }
+        }
+        matchedRow = bestRow || rows[0];
+      }
+
+      const targetItemIdx = matchedRow.index;
+      const rowInDom = Boolean(
+        el.diffRenderRoot.querySelector(`tr[data-item-index="${targetItemIdx}"]`)
+      );
+      let needRerender = false;
+
+      if (state.searchMode === 'filter' && state.searchQuery && !rowInDom) {
+        state.searchMode = 'locate';
+        syncSearchModeUI();
+        needRerender = true;
+      }
+      if (state.onlyDiff && (!rowInDom || matchedRow.status === 'equal')) {
+        state.pinnedContextAnchor = {
+          mode: 'text',
+          sheetIdx: state.activeSheetIndex,
+          pairIdx: null,
+          itemIndex: targetItemIdx,
+        };
+        if (!rowInDom) needRerender = true;
+      }
+
+      if (needRerender) {
+        recomputeAndRender(false, false, { autoFocusFirst: false });
+      }
+
+      clearGotoHighlights();
+      const targetTr = el.diffRenderRoot.querySelector(`tr[data-item-index="${targetItemIdx}"]`);
+      if (targetTr) {
+        void targetTr.offsetWidth;
+        targetTr.classList.add('goto-target-active');
+        const textScroll = el.diffRenderRoot.querySelector('.text-diff-scroll');
+        scrollTargetToFirstRow({
+          mode: 'text',
+          primaryPane: textScroll,
+          siblingPane: null,
+          anchorEl: targetTr,
+          targetCellEl: null,
+          isHeaderRow: false,
+        });
+      }
+
+      if (global.DiffMinimap) {
+        if (matchedRow.status !== 'equal') {
+          global.DiffMinimap.setActiveFocusAnchor(String(targetItemIdx));
+        }
+        global.DiffMinimap.scheduleRedraw();
+      }
+      return;
+    }
+
+    if (mode === 'document') {
+      const items = res.items || [];
+      if (items.length === 0) {
+        setGotoFeedback('当前文档没有可跳转的段落或内容块', true);
+        return;
+      }
+
+      dismissGotoPopoverBeforeScroll();
+
+      const clamped = Math.max(1, Math.min(items.length, parsed.rowNum));
+      const matchedItem = items[clamped - 1];
+      const targetItemIdx = matchedItem ? matchedItem.index : clamped - 1;
+      const blockInDom = Boolean(
+        el.diffRenderRoot.querySelector(`.doc-container > [data-item-index="${targetItemIdx}"]`)
+      );
+      let needRerender = false;
+
+      if (state.searchMode === 'filter' && state.searchQuery && !blockInDom) {
+        state.searchMode = 'locate';
+        syncSearchModeUI();
+        needRerender = true;
+      }
+      if (state.onlyDiff && (!blockInDom || (matchedItem && matchedItem.status === 'equal'))) {
+        state.pinnedContextAnchor = {
+          mode: 'document',
+          sheetIdx: state.activeSheetIndex,
+          pairIdx: null,
+          itemIndex: targetItemIdx,
+        };
+        if (!blockInDom) needRerender = true;
+      }
+
+      if (needRerender) {
+        recomputeAndRender(false, false, { autoFocusFirst: false });
+      }
+
+      clearGotoHighlights();
+      const targetBlock = el.diffRenderRoot.querySelector(
+        `.doc-container > [data-item-index="${targetItemIdx}"]`
+      );
+      if (targetBlock) {
+        void targetBlock.offsetWidth;
+        targetBlock.classList.add('goto-target-active');
+        const docScroll = el.diffRenderRoot.querySelector('.doc-scroll');
+        scrollTargetToFirstRow({
+          mode: 'document',
+          primaryPane: docScroll,
+          siblingPane: null,
+          anchorEl: targetBlock,
+          targetCellEl: null,
+          isHeaderRow: false,
+        });
+      }
+
+      if (global.DiffMinimap) {
+        if (matchedItem && matchedItem.status !== 'equal') {
+          global.DiffMinimap.setActiveFocusAnchor(String(targetItemIdx));
+        }
+        global.DiffMinimap.scheduleRedraw();
+      }
+    }
+  }
+
   function updateReloadBtnVisibility() {
     const canReloadDisk = Boolean(
       hasNativeBridge() &&
@@ -2312,6 +3168,7 @@
     el.welcomeState.classList.add('hidden');
     el.diffRenderRoot.classList.remove('hidden');
     el.exportHtmlBtn.disabled = false;
+    if (el.gotoLineBtn) el.gotoLineBtn.disabled = false;
     updateReloadBtnVisibility();
 
     const mode = resolveComparisonMode();
@@ -2403,6 +3260,10 @@
     }
     if (shouldRestoreAnchor && capturedAnchor) {
       restoreViewportAnchor(capturedAnchor);
+    }
+
+    if (el.gotoLinePopover && !el.gotoLinePopover.classList.contains('hidden')) {
+      updateGotoPopoverMeta();
     }
 
     if (shouldRecordHistory && global.HistoryStore && state.currentResult) {
@@ -2618,6 +3479,8 @@
   function showHomeView() {
     state.pinnedContextAnchor = null;
     lastSearchOriginAnchor = null;
+    closeGotoLinePopover();
+    if (el.gotoLineBtn) el.gotoLineBtn.disabled = true;
     el.diffRenderRoot.classList.add('hidden');
     el.outlineSidebar.classList.add('hidden');
     if (el.searchNavSidebar) el.searchNavSidebar.classList.add('hidden');
@@ -3022,10 +3885,11 @@ html, body { overflow: auto !important; height: auto !important; }
       );
     });
 
-    // Column Manager Popover & Header Context Menu Global Dismissal
+    // Column Manager Popover, Go-to-Row Popover & Header Context Menu Global Dismissal
     el.colManagerBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       closeColContextMenu();
+      closeGotoLinePopover();
       const willOpen = el.colManagerPopover.classList.contains('hidden');
       if (willOpen && state.currentResult && state.currentResult.mode === 'table') {
         renderColManagerPopoverList(state.currentResult);
@@ -3039,6 +3903,76 @@ html, body { overflow: auto !important; height: auto !important; }
     el.colShowAllBtn.addEventListener('click', () => resetSheetColumns(true, false));
     el.colResetOrderBtn.addEventListener('click', () => resetSheetColumns(false, true));
 
+    if (el.gotoLineBtn) {
+      el.gotoLineBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleGotoLinePopover();
+      });
+    }
+    if (el.gotoLinePopover) {
+      el.gotoLinePopover.addEventListener('click', (e) => e.stopPropagation());
+    }
+    if (el.gotoSideSegmented) {
+      el.gotoSideSegmented.querySelectorAll('button[data-goto-side]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const nextSide = btn.getAttribute('data-goto-side');
+          if (nextSide === 'left' || nextSide === 'right') {
+            state.gotoSide = nextSide;
+            syncGotoSideUI();
+            setGotoFeedback('', false);
+            if (el.gotoLineInput) {
+              el.gotoLineInput.focus();
+              el.gotoLineInput.select();
+            }
+          }
+        });
+      });
+    }
+    if (el.gotoConfirmBtn) {
+      el.gotoConfirmBtn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+      });
+      el.gotoConfirmBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        executeGotoLine();
+      });
+    }
+    if (el.gotoLineInput) {
+      el.gotoLineInput.addEventListener('input', () => {
+        setGotoFeedback('', false);
+      });
+      el.gotoLineInput.addEventListener('keydown', (e) => {
+        const isEnterKey =
+          e.key === 'Enter' ||
+          (e.isComposing && (e.code === 'Enter' || e.code === 'NumpadEnter'));
+        if (isEnterKey) {
+          if (!e.isComposing && e.keyCode !== 229) {
+            e.preventDefault();
+            e.stopPropagation();
+            executeGotoLine();
+          } else {
+            const normVal = normalizeGotoRaw(el.gotoLineInput.value).trim();
+            if (
+              /^(?:#|第)?\s*(?:left|right|[lrLR左右])?\s*[:：\-]?\s*[A-Za-z]{0,3}\s*\d+/i.test(
+                normVal
+              )
+            ) {
+              setTimeout(() => {
+                if (el.gotoLinePopover && !el.gotoLinePopover.classList.contains('hidden')) {
+                  executeGotoLine();
+                }
+              }, 0);
+            }
+          }
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeGotoLinePopover();
+        }
+      });
+    }
+
     window.addEventListener('click', (e) => {
       if (!el.colManagerPopover.classList.contains('hidden') && !e.target.closest('#colManagerAnchor')) {
         el.colManagerPopover.classList.add('hidden');
@@ -3046,12 +3980,20 @@ html, body { overflow: auto !important; height: auto !important; }
       if (!el.colContextMenu.classList.contains('hidden') && !e.target.closest('#colContextMenu')) {
         closeColContextMenu();
       }
+      if (
+        el.gotoLinePopover &&
+        !el.gotoLinePopover.classList.contains('hidden') &&
+        !e.target.closest('#gotoLineAnchor')
+      ) {
+        closeGotoLinePopover();
+      }
     });
 
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         el.colManagerPopover.classList.add('hidden');
         closeColContextMenu();
+        closeGotoLinePopover();
       }
     });
 
@@ -3191,6 +4133,7 @@ html, body { overflow: auto !important; height: auto !important; }
           e.preventDefault();
           el.colManagerPopover.classList.add('hidden');
           closeColContextMenu();
+          closeGotoLinePopover();
           el.searchInput.blur();
         }
       });
@@ -3296,6 +4239,15 @@ html, body { overflow: auto !important; height: auto !important; }
             return;
           }
         }
+        if (!e.altKey && !e.shiftKey && e.code === 'KeyL') {
+          const pasteOpen = el.pasteModal && !el.pasteModal.classList.contains('hidden');
+          const historyOpen = el.historyModal && !el.historyModal.classList.contains('hidden');
+          if (!pasteOpen && !historyOpen) {
+            e.preventDefault();
+            global.NativeHost.menuCommand('gotoLine');
+            return;
+          }
+        }
       }
 
       if (hasWinBridge()) {
@@ -3386,6 +4338,11 @@ html, body { overflow: auto !important; height: auto !important; }
             if (e.code === 'KeyF') {
               e.preventDefault();
               global.NativeHost.menuCommand('focusSearch');
+              return;
+            }
+            if (e.code === 'KeyL') {
+              e.preventDefault();
+              global.NativeHost.menuCommand('gotoLine');
               return;
             }
             if (e.code === 'KeyU') {
@@ -3773,6 +4730,9 @@ html, body { overflow: auto !important; height: auto !important; }
           if (global.SearchNavigator && typeof global.SearchNavigator.togglePane === 'function') {
             global.SearchNavigator.togglePane();
           }
+          break;
+        case 'gotoLine':
+          openGotoLinePopover();
           break;
         case 'toggleTheme':
           el.themeToggleBtn.click();

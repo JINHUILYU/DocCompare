@@ -904,6 +904,7 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         findPrevItem.keyEquivalentModifierMask = [.command, .shift]
         let toggleSearchPaneItem = editMenu.addItem(withTitle: "切换搜索结果导航窗格", action: #selector(menuToggleSearchPane), keyEquivalent: "f")
         toggleSearchPaneItem.keyEquivalentModifierMask = [.command, .option]
+        editMenu.addItem(withTitle: "跳转到指定行...", action: #selector(menuGotoLine), keyEquivalent: "l")
 
         // 4. View Menu
         let viewMenuItem = NSMenuItem()
@@ -1007,6 +1008,7 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
     @objc private func menuFindNext() { sendMenuCmd("findNext") }
     @objc private func menuFindPrev() { sendMenuCmd("findPrev") }
     @objc private func menuToggleSearchPane() { sendMenuCmd("toggleSearchPane") }
+    @objc private func menuGotoLine() { sendMenuCmd("gotoLine") }
     @objc private func menuLayoutSplit() { sendMenuCmd("layoutSplit") }
     @objc private func menuLayoutUnified() { sendMenuCmd("layoutUnified") }
     @objc private func menuToggleWrap() { sendMenuCmd("toggleWrap") }

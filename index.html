@@ -181,6 +181,24 @@
           <button type="button" class="btn" id="searchPaneToggleBtn" title="显示或隐藏 Word 风格搜索结果上下文导航窗格 (⌥⌘F)">结果窗格</button>
         </div>
         <div class="toolbar-divider"></div>
+        <div class="goto-line-anchor" id="gotoLineAnchor">
+          <button type="button" class="btn" id="gotoLineBtn" disabled title="跳转到指定行号或单元格坐标 (⌘L)">↳ 跳转行</button>
+          <div class="goto-line-popover hidden" id="gotoLinePopover" role="dialog" aria-label="跳转到指定行">
+            <div class="goto-popover-header">
+              <span class="goto-popover-title" id="gotoPopoverTitle">跳转到指定行</span>
+              <div class="segmented goto-side-seg" id="gotoSideSegmented">
+                <button type="button" data-goto-side="right" class="active" title="按右侧对比文件（新版）行号定位">右侧 (新)</button>
+                <button type="button" data-goto-side="left" title="按左侧基准文件（旧版）行号定位">左侧 (旧)</button>
+              </div>
+            </div>
+            <div class="goto-range-hint" id="gotoRangeHint">加载文件后可输入行号快速定位</div>
+            <div class="goto-input-row">
+              <input type="text" class="goto-line-input" id="gotoLineInput" placeholder="输入行号 (如 120 或 C120)..." autocomplete="off" />
+              <button type="button" class="btn btn-primary" id="gotoConfirmBtn">跳转</button>
+            </div>
+            <div class="goto-feedback hidden" id="gotoFeedback"></div>
+          </div>
+        </div>
         <button class="btn btn-icon" id="prevDiffBtn" disabled title="上一处差异 (快捷键 [ )">↑ 上一处</button>
         <button class="btn btn-icon" id="nextDiffBtn" disabled title="下一处差异 (快捷键 ] )">↓ 下一处</button>
         <span id="diffCursorLabel" style="font-size:12px;color:var(--text-muted);min-width:38px;"></span>

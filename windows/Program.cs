@@ -114,12 +114,21 @@ internal sealed class MainForm : Form
         Directory.CreateDirectory(_snapshotsDir);
         Directory.CreateDirectory(_webViewDataDir);
 
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoScaleMode = AutoScaleMode.Dpi;
+
         Text = "DocCompare — 多格式文档与多行表格对比";
-        MinimumSize = new Size(900, 560);
+        var screen = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, ScalePx(1440), ScalePx(900));
+        var minW = Math.Min(ScalePx(900), Math.Max(ScalePx(480), (int)(screen.Width * 0.9)));
+        var minH = Math.Min(ScalePx(560), Math.Max(ScalePx(360), (int)(screen.Height * 0.85)));
+        minW = Math.Min(minW, screen.Width);
+        minH = Math.Min(minH, screen.Height);
+        MinimumSize = new Size(minW, minH);
         StartPosition = FormStartPosition.CenterScreen;
-        var screen = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1440, 900);
-        Width = Math.Min(1540, Math.Max(1120, (int)(screen.Width * 0.86)));
-        Height = Math.Min(960, Math.Max(720, (int)(screen.Height * 0.86)));
+        var maxInitialW = Math.Max(minW, Math.Min(screen.Width, ScalePx(1540)));
+        var maxInitialH = Math.Max(minH, Math.Min(screen.Height, ScalePx(960)));
+        Width = Math.Clamp(Math.Max(ScalePx(1120), (int)(screen.Width * 0.86)), minW, maxInitialW);
+        Height = Math.Clamp(Math.Max(ScalePx(720), (int)(screen.Height * 0.86)), minH, maxInitialH);
 
         try
         {
@@ -164,6 +173,12 @@ internal sealed class MainForm : Form
         DragEnter += OnFormDragEnter;
         DragDrop += OnFormDragDrop;
         Load += async (_, _) => await InitializeWebViewAsync();
+    }
+
+    private int ScalePx(int logicalPx)
+    {
+        var dpi = DeviceDpi > 0 ? DeviceDpi : 96;
+        return (int)Math.Round(logicalPx * (dpi / 96.0));
     }
 
     private static HttpClient CreateHttpClient()
@@ -263,7 +278,7 @@ internal sealed class MainForm : Form
     // =========================================================
     private MenuStrip BuildMenuStrip()
     {
-        var strip = new MenuStrip { Padding = new Padding(4, 2, 0, 2) };
+        var strip = new MenuStrip { Padding = new Padding(ScalePx(4), ScalePx(2), 0, ScalePx(2)) };
 
         // 1. File Menu
         var fileMenu = new ToolStripMenuItem("文件(&F)");
@@ -305,6 +320,7 @@ internal sealed class MainForm : Form
         viewMenu.DropDownItems.Add(MakeItem("查找下一处", Keys.Control | Keys.G, (_, _) => SendMenuCmd("findNext")));
         viewMenu.DropDownItems.Add(MakeItem("查找上一处", Keys.Control | Keys.Shift | Keys.G, (_, _) => SendMenuCmd("findPrev")));
         viewMenu.DropDownItems.Add(MakeItem("切换搜索结果导航窗格", Keys.Control | Keys.Alt | Keys.F, (_, _) => SendMenuCmd("toggleSearchPane")));
+        viewMenu.DropDownItems.Add(MakeItem("跳转到指定行...", Keys.Control | Keys.L, (_, _) => SendMenuCmd("gotoLine")));
         viewMenu.DropDownItems.Add(new ToolStripSeparator());
         viewMenu.DropDownItems.Add(MakeItem("切换浅色 / 深色主题", Keys.Control | Keys.Shift | Keys.L, (_, _) => SendMenuCmd("toggleTheme")));
 
@@ -996,69 +1012,119 @@ internal sealed class MainForm : Form
 
     private void PresentUpdateAvailableDialog(ReleaseInfo info)
     {
+        using var titleFont = new Font(Font.FontFamily, 10F, FontStyle.Bold);
+        using var primaryBtnFont = new Font(Font.FontFamily, Font.Size, FontStyle.Bold);
         using var dlg = new Form
         {
             Text = $"发现新版本 DocCompare {info.TagName}",
-            Size = new Size(540, 390),
-            FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false,
+            AutoScaleDimensions = new SizeF(96F, 96F),
+            AutoScaleMode = AutoScaleMode.Dpi,
+            FormBorderStyle = FormBorderStyle.Sizable,
+            MaximizeBox = true,
             MinimizeBox = false,
             StartPosition = FormStartPosition.CenterParent,
             Icon = Icon,
+            ClientSize = new Size(ScalePx(620), ScalePx(440)),
+            MinimumSize = new Size(ScalePx(500), ScalePx(340)),
         };
 
-        var lblHeader = new Label
+        var layout = new TableLayoutPanel
         {
-            Text = $"当前版本：v{CurrentVersion}   →   最新版本：v{info.Version}\r\n更新过程中会自动保留你所有的对比历史记录。",
-            Location = new Point(16, 14),
-            Size = new Size(500, 42),
-            Font = new Font(Font.FontFamily, 9.5f, FontStyle.Bold),
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 4,
+            Padding = new Padding(ScalePx(16)),
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var lblTitle = new Label
+        {
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            Font = titleFont,
+            Text = $"当前版本：v{CurrentVersion}   →   最新版本：v{info.Version}",
+            Margin = new Padding(0, 0, 0, ScalePx(4)),
+        };
+
+        var lblSub = new Label
+        {
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            ForeColor = SystemColors.GrayText,
+            Text = "更新过程中会自动保留你所有的对比历史记录。",
+            Margin = new Padding(0, 0, 0, ScalePx(10)),
         };
 
         var txtNotes = new TextBox
         {
+            Dock = DockStyle.Fill,
             Multiline = true,
             ReadOnly = true,
+            WordWrap = true,
             ScrollBars = ScrollBars.Vertical,
-            Location = new Point(16, 62),
-            Size = new Size(492, 230),
-            Text = info.Notes.Replace("\r\n", "\n").Replace("\n", "\r\n"),
             BackColor = SystemColors.Window,
+            Text = info.Notes.Replace("\r\n", "\n").Replace("\n", "\r\n"),
+            Margin = new Padding(0, 0, 0, ScalePx(12)),
         };
+
+        var buttonPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(0),
+        };
+
+        Button MakeDialogButton(string text, DialogResult result, bool isPrimary = false)
+        {
+            var b = new Button
+            {
+                Text = text,
+                DialogResult = result,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(ScalePx(92), ScalePx(34)),
+                Padding = new Padding(ScalePx(12), ScalePx(4), ScalePx(12), ScalePx(4)),
+                Margin = new Padding(0, ScalePx(2), ScalePx(8), ScalePx(2)),
+                UseVisualStyleBackColor = true,
+            };
+            if (isPrimary)
+            {
+                b.Font = primaryBtnFont;
+            }
+            return b;
+        }
 
         var hasInAppPackage = !string.IsNullOrEmpty(info.PortableZipUrl) || !string.IsNullOrEmpty(info.SetupExeUrl);
-        var btnUpdate = new Button
-        {
-            Text = hasInAppPackage ? "立即下载并更新" : "前往 GitHub 下载",
-            Location = new Point(16, 306),
-            Size = new Size(150, 32),
-            DialogResult = DialogResult.Yes,
-        };
-        var btnLater = new Button
-        {
-            Text = "稍后提醒",
-            Location = new Point(176, 306),
-            Size = new Size(100, 32),
-            DialogResult = DialogResult.Cancel,
-        };
-        var btnSkip = new Button
-        {
-            Text = "跳过此版本",
-            Location = new Point(286, 306),
-            Size = new Size(105, 32),
-            DialogResult = DialogResult.Ignore,
-        };
-        var btnPage = new Button
-        {
-            Text = "发布页...",
-            Location = new Point(402, 306),
-            Size = new Size(106, 32),
-        };
+        var btnUpdate = MakeDialogButton(hasInAppPackage ? "立即下载并更新" : "前往 GitHub 下载", DialogResult.Yes, isPrimary: true);
+        var btnLater = MakeDialogButton("稍后提醒", DialogResult.Cancel);
+        var btnSkip = MakeDialogButton("跳过此版本", DialogResult.Ignore);
+        var btnPage = MakeDialogButton("查看发布页...", DialogResult.None);
         btnPage.Click += (_, _) => OpenExternalUrl(info.HtmlUrl);
 
-        dlg.Controls.AddRange(new Control[] { lblHeader, txtNotes, btnUpdate, btnLater, btnSkip, btnPage });
+        buttonPanel.Controls.AddRange(new Control[] { btnUpdate, btnLater, btnSkip, btnPage });
+
+        layout.Controls.Add(lblTitle, 0, 0);
+        layout.Controls.Add(lblSub, 0, 1);
+        layout.Controls.Add(txtNotes, 0, 2);
+        layout.Controls.Add(buttonPanel, 0, 3);
+
+        dlg.Controls.Add(layout);
         dlg.AcceptButton = btnUpdate;
         dlg.CancelButton = btnLater;
+        dlg.Shown += (_, _) =>
+        {
+            txtNotes.SelectionStart = 0;
+            txtNotes.SelectionLength = 0;
+            txtNotes.ScrollToCaret();
+            btnUpdate.Focus();
+        };
 
         var choice = dlg.ShowDialog(this);
         if (choice == DialogResult.Yes)
@@ -1092,18 +1158,69 @@ internal sealed class MainForm : Form
         using var progressForm = new Form
         {
             Text = $"正在更新 DocCompare {info.TagName}",
-            Size = new Size(440, 155),
+            AutoScaleDimensions = new SizeF(96F, 96F),
+            AutoScaleMode = AutoScaleMode.Dpi,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
             MinimizeBox = false,
             ControlBox = false,
             StartPosition = FormStartPosition.CenterParent,
+            Icon = Icon,
+            ClientSize = new Size(ScalePx(480), ScalePx(156)),
         };
-        var lblStatus = new Label { Text = "正在连接 GitHub...", Location = new Point(18, 18), Size = new Size(390, 22) };
-        var bar = new ProgressBar { Location = new Point(18, 46), Size = new Size(390, 22), Style = ProgressBarStyle.Marquee };
-        var btnCancel = new Button { Text = "取消", Location = new Point(328, 78), Size = new Size(80, 28) };
+
+        var progressLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            Padding = new Padding(ScalePx(18), ScalePx(16), ScalePx(18), ScalePx(14)),
+        };
+        progressLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        progressLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        progressLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        progressLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var lblStatus = new Label
+        {
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            Text = "正在连接 GitHub...",
+            Margin = new Padding(0, 0, 0, ScalePx(10)),
+        };
+        var bar = new ProgressBar
+        {
+            Dock = DockStyle.Top,
+            Height = ScalePx(22),
+            Style = ProgressBarStyle.Marquee,
+            Margin = new Padding(0),
+        };
+        var cancelFlow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.RightToLeft,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(0, ScalePx(8), 0, 0),
+        };
+        var btnCancel = new Button
+        {
+            Text = "取消",
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(ScalePx(84), ScalePx(32)),
+            Padding = new Padding(ScalePx(12), ScalePx(3), ScalePx(12), ScalePx(3)),
+            Margin = new Padding(0),
+            UseVisualStyleBackColor = true,
+        };
         btnCancel.Click += (_, _) => cts.Cancel();
-        progressForm.Controls.AddRange(new Control[] { lblStatus, bar, btnCancel });
+        cancelFlow.Controls.Add(btnCancel);
+
+        progressLayout.Controls.Add(lblStatus, 0, 0);
+        progressLayout.Controls.Add(bar, 0, 1);
+        progressLayout.Controls.Add(cancelFlow, 0, 2);
+
+        progressForm.Controls.Add(progressLayout);
         progressForm.Show(this);
 
         var tempRoot = Path.Combine(Path.GetTempPath(), $"DocCompareUpdate-{Guid.NewGuid():N}");

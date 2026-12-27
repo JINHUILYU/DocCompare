@@ -449,11 +449,115 @@ html, body {
   min-width: 25px;
 }
 
-#searchPaneToggleBtn.active {
+#searchPaneToggleBtn.active,
+#gotoLineBtn.active {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: 600;
+}
+
+/* Go-to-Row / Line / Excel Cell Toolbar Anchor & Floating Popover */
+.goto-line-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.goto-line-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 292px;
+  z-index: 120;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+[data-theme="dark"] .goto-line-popover {
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.32);
+}
+
+.goto-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.goto-popover-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-main);
+  white-space: nowrap;
+}
+
+.goto-side-seg {
+  flex-shrink: 0;
+}
+
+.goto-side-seg button {
+  padding: 2px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.goto-range-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.goto-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.goto-line-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-main);
+  font-size: 12.5px;
+  font-family: var(--font-mono, monospace);
+  outline: none;
+  transition: border-color 0.12s, background 0.12s, box-shadow 0.12s;
+}
+
+.goto-line-input::placeholder {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.goto-line-input:focus {
+  border-color: var(--accent);
+  background: var(--bg-panel);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.goto-feedback {
+  font-size: 11.5px;
+  color: var(--accent);
+  line-height: 1.35;
+}
+
+.goto-feedback.is-warn {
+  color: #d97706;
+}
+
+[data-theme="dark"] .goto-feedback.is-warn {
+  color: #fbbf24;
 }
 
 .zoom-ctrl-group {
@@ -1233,6 +1337,18 @@ table.diff-grid td.rownum-col {
 table.diff-grid thead th.rownum-col {
   z-index: 7;
   text-align: center;
+  cursor: pointer;
+  transition: background-color 0.12s, color 0.12s;
+}
+
+table.diff-grid thead th.rownum-col:hover {
+  background: #e0e7ff;
+  color: #4f46e5;
+}
+
+[data-theme="dark"] table.diff-grid thead th.rownum-col:hover {
+  background: #252c52;
+  color: #a5b4fc;
 }
 
 .th-inner {
@@ -1850,6 +1966,133 @@ table.code-diff-table tr.line-equal.search-context-row-active > td.code-cell {
 .doc-block-card.search-context-row-active:not(.status-modified):not(.status-added):not(.status-removed):not(.status-placeholder),
 .doc-row-split.search-context-row-active > .doc-block-card:not(.status-modified):not(.status-added):not(.status-removed):not(.status-placeholder) {
   background: var(--accent-soft);
+}
+
+/* =========================================================
+   GO-TO-ROW / LINE / BLOCK / EXCEL CELL TARGET HIGHLIGHT
+   ========================================================= */
+@keyframes gotoTargetPulse {
+  0% {
+    box-shadow: var(--goto-base-shadow), inset 0 0 0 999px rgba(99, 102, 241, 0.30);
+  }
+  40% {
+    box-shadow: var(--goto-base-shadow), inset 0 0 0 999px rgba(99, 102, 241, 0.16);
+  }
+  100% {
+    box-shadow: var(--goto-base-shadow), inset 0 0 0 999px rgba(99, 102, 241, 0);
+  }
+}
+
+/* Table Diff & Code/Text Line Diff Jumped Row */
+table.diff-grid tr.goto-target-active > td,
+table.code-diff-table tr.goto-target-active > td {
+  --goto-base-shadow: inset 0 1.5px 0 rgba(99, 102, 241, 0.55), inset 0 -1.5px 0 rgba(99, 102, 241, 0.55);
+  box-shadow: var(--goto-base-shadow);
+  animation: gotoTargetPulse 1.15s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+table.diff-grid tr.goto-target-active > td:first-child,
+table.code-diff-table tr.goto-target-active > td:first-child {
+  --goto-base-shadow: inset 4px 0 0 #6366f1, inset 0 1.5px 0 rgba(99, 102, 241, 0.55), inset 0 -1.5px 0 rgba(99, 102, 241, 0.55);
+  box-shadow: var(--goto-base-shadow);
+}
+
+/* Soft indigo tint on target row cells (preserving diff token/cell colors) */
+table.diff-grid tr.goto-target-active > td:where(:not(.rownum-col, .col-rownum, .cell-missing-row, .cell-removed, .cell-added, .cell-modified)),
+table.code-diff-table tr.line-equal.goto-target-active > td.code-cell:where(:not(.code-empty)) {
+  background-color: rgba(99, 102, 241, 0.12);
+}
+
+table.code-diff-table tr.line-removed.goto-target-active > td.code-left,
+table.code-diff-table tr.line-removed.goto-target-active > td.code-unified,
+table.code-diff-table tr.line-modified.goto-target-active > td.code-left {
+  background-color: var(--diff-del-row-bg);
+  background-image: linear-gradient(rgba(99, 102, 241, 0.12), rgba(99, 102, 241, 0.12));
+}
+
+table.code-diff-table tr.line-added.goto-target-active > td.code-right,
+table.code-diff-table tr.line-added.goto-target-active > td.code-unified {
+  background-color: var(--diff-ins-row-bg);
+  background-image: linear-gradient(rgba(99, 102, 241, 0.12), rgba(99, 102, 241, 0.12));
+}
+
+table.code-diff-table tr.line-modified.goto-target-active > td.code-right,
+table.code-diff-table tr.line-modified.goto-target-active > td.code-unified {
+  background-color: var(--diff-mod-row-bg);
+  background-image: linear-gradient(rgba(99, 102, 241, 0.12), rgba(99, 102, 241, 0.12));
+}
+
+/* Sticky row-number column (.col-rownum / .rownum-col) MUST remain 100% opaque so scrolled cells never bleed behind it */
+table.diff-grid tr.goto-target-active > td.rownum-col,
+table.diff-grid tr.goto-target-active > td.col-rownum,
+table.code-diff-table tr.goto-target-active > td.ln {
+  background: #e0e7ff;
+  color: #4338ca;
+  font-weight: 700;
+}
+
+[data-theme="dark"] table.diff-grid tr.goto-target-active > td,
+[data-theme="dark"] table.code-diff-table tr.goto-target-active > td {
+  --goto-base-shadow: inset 0 1.5px 0 rgba(129, 140, 248, 0.62), inset 0 -1.5px 0 rgba(129, 140, 248, 0.62);
+}
+
+[data-theme="dark"] table.diff-grid tr.goto-target-active > td:first-child,
+[data-theme="dark"] table.code-diff-table tr.goto-target-active > td:first-child {
+  --goto-base-shadow: inset 4px 0 0 #818cf8, inset 0 1.5px 0 rgba(129, 140, 248, 0.62), inset 0 -1.5px 0 rgba(129, 140, 248, 0.62);
+}
+
+[data-theme="dark"] table.diff-grid tr.goto-target-active > td:where(:not(.rownum-col, .col-rownum, .cell-missing-row, .cell-removed, .cell-added, .cell-modified)),
+[data-theme="dark"] table.code-diff-table tr.line-equal.goto-target-active > td.code-cell:where(:not(.code-empty)) {
+  background-color: rgba(99, 102, 241, 0.22);
+}
+
+[data-theme="dark"] table.diff-grid tr.goto-target-active > td.rownum-col,
+[data-theme="dark"] table.diff-grid tr.goto-target-active > td.col-rownum,
+[data-theme="dark"] table.code-diff-table tr.goto-target-active > td.ln {
+  background: #252c52;
+  color: #a5b4fc;
+}
+
+/* Specific Excel Coordinate Cell Focal Highlight (e.g. C120) */
+table.diff-grid tr.goto-target-active > td.goto-cell-active,
+table.diff-grid td.goto-cell-active {
+  --goto-base-shadow: inset 0 0 0 2px #6366f1, 0 0 0 2px rgba(99, 102, 241, 0.20);
+  box-shadow: var(--goto-base-shadow);
+  background-color: rgba(99, 102, 241, 0.22);
+  position: relative;
+  z-index: 2;
+}
+
+[data-theme="dark"] table.diff-grid tr.goto-target-active > td.goto-cell-active,
+[data-theme="dark"] table.diff-grid td.goto-cell-active {
+  --goto-base-shadow: inset 0 0 0 2px #818cf8, 0 0 0 2px rgba(129, 140, 248, 0.28);
+  box-shadow: var(--goto-base-shadow);
+  background-color: rgba(99, 102, 241, 0.32);
+}
+
+/* Structured Document Mode (.docx / Markdown) Jumped Block */
+.doc-container > .doc-block-card.goto-target-active,
+.doc-container > .doc-row-split.goto-target-active > .doc-block-card {
+  --goto-base-shadow: inset 4px 0 0 #6366f1, 0 0 0 1.5px rgba(99, 102, 241, 0.50), 0 4px 14px rgba(99, 102, 241, 0.14);
+  border-color: #6366f1;
+  box-shadow: var(--goto-base-shadow);
+  animation: gotoTargetPulse 1.15s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.doc-container > .doc-block-card.goto-target-active:where(:not(.status-modified, .status-added, .status-removed, .status-placeholder)),
+.doc-container > .doc-row-split.goto-target-active > .doc-block-card:where(:not(.status-modified, .status-added, .status-removed, .status-placeholder)) {
+  background-color: rgba(99, 102, 241, 0.12);
+}
+
+[data-theme="dark"] .doc-container > .doc-block-card.goto-target-active,
+[data-theme="dark"] .doc-container > .doc-row-split.goto-target-active > .doc-block-card {
+  --goto-base-shadow: inset 4px 0 0 #818cf8, 0 0 0 1.5px rgba(129, 140, 248, 0.58), 0 4px 16px rgba(0, 0, 0, 0.36);
+  border-color: #818cf8;
+}
+
+[data-theme="dark"] .doc-container > .doc-block-card.goto-target-active:where(:not(.status-modified, .status-added, .status-removed, .status-placeholder)),
+[data-theme="dark"] .doc-container > .doc-row-split.goto-target-active > .doc-block-card:where(:not(.status-modified, .status-added, .status-removed, .status-placeholder)) {
+  background-color: rgba(99, 102, 241, 0.22);
 }
 
 /* Paste Text Modal */
