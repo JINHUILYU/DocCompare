@@ -86,11 +86,32 @@ internal sealed class MainForm : Form
     private readonly MenuStrip _menuStrip;
     private readonly ToolStripMenuItem _recentMenu;
     private readonly WebView2 _webView;
+    private readonly System.Windows.Forms.Timer _fileWatchTimer;
+
+    private readonly record struct FileSignature(long MtimeMs, long Size);
 
     private bool _isWebReady;
     private readonly List<string> _pendingOpenPaths = new();
     private List<JsonObject> _historyEntries = new();
     private ReleaseInfo? _cachedRelease;
+
+    // External File Change Watcher State (Hybrid 1.2s Stat + Focus Check + 350ms Settle Guard)
+    private string? _watchedLeftPath;
+    private string? _watchedRightPath;
+    private FileSignature? _watchedLeftBaseline;
+    private FileSignature? _watchedRightBaseline;
+    private readonly Dictionary<string, FileSignature> _lastLoadedSignatures = new(StringComparer.OrdinalIgnoreCase);
+    private string? _lastNotifiedToken;
+    private long _watchGeneration;
+    private long _activeSettleId;
+    private bool _isSettleInFlight;
+    private FileSignature? _inFlightProbeLeft;
+    private FileSignature? _inFlightProbeRight;
+    private int _leftZeroSizeStreak;
+    private int _rightZeroSizeStreak;
+    private long _leftZeroLastCheckTickMs;
+    private long _rightZeroLastCheckTickMs;
+    private long _lastFocusProbeTickMs;
 
     public string CurrentVersion { get; }
 
@@ -98,7 +119,7 @@ internal sealed class MainForm : Form
     {
         _startupArgs = args ?? Array.Empty<string>();
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        CurrentVersion = ver is not null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "1.6.0";
+        CurrentVersion = ver is not null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "1.6.5";
 
         _appDataDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -172,6 +193,27 @@ internal sealed class MainForm : Form
         AllowDrop = true;
         DragEnter += OnFormDragEnter;
         DragDrop += OnFormDragDrop;
+
+        _fileWatchTimer = new System.Windows.Forms.Timer { Interval = 1200 };
+        _fileWatchTimer.Tick += (_, _) => ProbeWatchedFiles();
+
+        Activated += (_, _) =>
+        {
+            if (_watchedLeftPath is null && _watchedRightPath is null) return;
+            var nowTick = Environment.TickCount64;
+            if (nowTick - _lastFocusProbeTickMs < 120) return;
+            _lastFocusProbeTickMs = nowTick;
+            ProbeWatchedFiles();
+        };
+
+        FormClosed += (_, _) =>
+        {
+            _watchGeneration++;
+            CancelPendingSettle();
+            _fileWatchTimer.Stop();
+            _fileWatchTimer.Dispose();
+        };
+
         Load += async (_, _) => await InitializeWebViewAsync();
     }
 
@@ -185,7 +227,7 @@ internal sealed class MainForm : Form
     {
         var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("DocCompare-Windows/1.6.0");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("DocCompare-Windows/1.6.5");
         return client;
     }
 
@@ -454,13 +496,12 @@ internal sealed class MainForm : Form
                 if (!string.IsNullOrEmpty(openId)) OpenHistoryById(openId);
                 break;
 
+            case "watchPaths":
+                UpdateWatchedPaths(body.GetStr("leftPath"), body.GetStr("rightPath"));
+                break;
+
             case "reloadPaths":
-                var lp = body.GetStr("leftPath");
-                var rp = body.GetStr("rightPath");
-                if (!string.IsNullOrEmpty(lp) && !string.IsNullOrEmpty(rp))
-                {
-                    DeliverPathsToWeb(new[] { lp, rp }, forcedSide: null, preserveViewPosition: true);
-                }
+                HandleReloadPaths(body.GetStr("leftPath"), body.GetStr("rightPath"));
                 break;
 
             case "showUpdatePrompt":
@@ -568,15 +609,33 @@ internal sealed class MainForm : Form
         return sb.ToString();
     }
 
+    private static byte[] ReadAllBytesShared(string fullPath)
+    {
+        using var fs = new FileStream(
+            fullPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete
+        );
+        var initialCapacity = fs.CanSeek && fs.Length > 0 && fs.Length <= int.MaxValue
+            ? (int)fs.Length
+            : 0;
+        using var ms = new MemoryStream(initialCapacity);
+        fs.CopyTo(ms);
+        return ms.ToArray();
+    }
+
     private string? EncodeFileItemJson(string fullPath)
     {
         try
         {
-            var bytes = File.ReadAllBytes(fullPath);
+            var normalizedPath = NormalizeWatchPath(fullPath) ?? fullPath;
+            var bytes = ReadAllBytesShared(normalizedPath);
+            RecordLoadedFileBaseline(normalizedPath, bytes.LongLength);
             var payload = new Dictionary<string, string>
             {
-                ["fileName"] = Path.GetFileName(fullPath),
-                ["filePath"] = fullPath,
+                ["fileName"] = Path.GetFileName(normalizedPath),
+                ["filePath"] = normalizedPath,
                 ["base64"] = Convert.ToBase64String(bytes),
             };
             return JsonSerializer.Serialize(payload);
@@ -592,12 +651,12 @@ internal sealed class MainForm : Form
     {
         if (!_isWebReady || _webView.CoreWebView2 is null || paths.Length == 0) return;
 
+        var preserveFlag = preserveViewPosition ? "true" : "false";
         if (paths.Length >= 2)
         {
             var jsonA = EncodeFileItemJson(paths[0]);
             var jsonB = EncodeFileItemJson(paths[1]);
             if (jsonA is null || jsonB is null) return;
-            var preserveFlag = preserveViewPosition ? "true" : "false";
             _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.NativeHost.loadNativePair({jsonA}, {jsonB}, {preserveFlag});");
         }
         else
@@ -606,13 +665,441 @@ internal sealed class MainForm : Form
             if (jsonItem is null) return;
             if (!string.IsNullOrEmpty(forcedSide))
             {
-                _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.NativeHost.loadNativeItem('{forcedSide}', {jsonItem});");
+                _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.NativeHost.loadNativeItem('{forcedSide}', {jsonItem}, {preserveFlag});");
             }
             else
             {
                 _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.NativeHost.handleNativeDrop(0, 0, [{jsonItem}]);");
             }
         }
+    }
+
+    // =========================================================
+    // External File Change Detection & Reload Bridge
+    // =========================================================
+    private static string? NormalizeWatchPath(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath)) return null;
+        var trimmed = rawPath.Trim();
+        try
+        {
+            return Path.GetFullPath(trimmed);
+        }
+        catch
+        {
+            return trimmed;
+        }
+    }
+
+    private static bool PathsMatch(string? a, string? b)
+    {
+        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+        return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static FileSignature? StatFileSignature(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try
+        {
+            var fi = new FileInfo(path);
+            fi.Refresh();
+            if (!fi.Exists) return null;
+            var mtimeMs = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+            var size = fi.Length;
+            return new FileSignature(mtimeMs, size);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void RecordLoadedFileBaseline(string normalizedPath, long fallbackByteCount)
+    {
+        var sig = StatFileSignature(normalizedPath)
+            ?? new FileSignature(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), fallbackByteCount);
+        _lastLoadedSignatures[normalizedPath] = sig;
+
+        if (PathsMatch(_watchedLeftPath, normalizedPath))
+        {
+            _watchedLeftBaseline = sig;
+            _leftZeroSizeStreak = sig.Size == 0 ? 1 : 0;
+            _leftZeroLastCheckTickMs = 0;
+        }
+        if (PathsMatch(_watchedRightPath, normalizedPath))
+        {
+            _watchedRightBaseline = sig;
+            _rightZeroSizeStreak = sig.Size == 0 ? 1 : 0;
+            _rightZeroLastCheckTickMs = 0;
+        }
+
+        CancelPendingSettle();
+        _watchGeneration++;
+        _lastNotifiedToken = null;
+    }
+
+    private void UpdateWatchedPaths(string? rawLeft, string? rawRight)
+    {
+        var newLeft = NormalizeWatchPath(rawLeft);
+        var newRight = NormalizeWatchPath(rawRight);
+
+        var oldLeft = _watchedLeftPath;
+        var oldRight = _watchedRightPath;
+        var oldLeftBase = _watchedLeftBaseline;
+        var oldRightBase = _watchedRightBaseline;
+
+        FileSignature? ResolveBaseline(
+            string? newPath,
+            string? sameSideOldPath,
+            FileSignature? sameSideOldBase,
+            string? oppositeOldPath,
+            FileSignature? oppositeOldBase)
+        {
+            if (string.IsNullOrEmpty(newPath)) return null;
+            if (PathsMatch(newPath, sameSideOldPath) && sameSideOldBase is not null)
+            {
+                return sameSideOldBase;
+            }
+            if (PathsMatch(newPath, oppositeOldPath) && oppositeOldBase is not null)
+            {
+                return oppositeOldBase;
+            }
+            if (_lastLoadedSignatures.TryGetValue(newPath, out var loadedSig))
+            {
+                return loadedSig;
+            }
+            return StatFileSignature(newPath);
+        }
+
+        var nextLeftBase = ResolveBaseline(newLeft, oldLeft, oldLeftBase, oldRight, oldRightBase);
+        var nextRightBase = ResolveBaseline(newRight, oldRight, oldRightBase, oldLeft, oldLeftBase);
+
+        var pathsChanged = !PathsMatch(newLeft, oldLeft)
+            || (newLeft is null != oldLeft is null)
+            || !PathsMatch(newRight, oldRight)
+            || (newRight is null != oldRight is null);
+
+        _watchedLeftPath = newLeft;
+        _watchedRightPath = newRight;
+        _watchedLeftBaseline = nextLeftBase;
+        _watchedRightBaseline = nextRightBase;
+
+        if (pathsChanged)
+        {
+            _leftZeroSizeStreak = nextLeftBase?.Size == 0 ? 1 : 0;
+            _rightZeroSizeStreak = nextRightBase?.Size == 0 ? 1 : 0;
+            _leftZeroLastCheckTickMs = 0;
+            _rightZeroLastCheckTickMs = 0;
+            CancelPendingSettle();
+            _watchGeneration++;
+            _lastNotifiedToken = null;
+        }
+
+        SyncFileWatchTimerState();
+    }
+
+    private void HandleReloadPaths(string? rawLeft, string? rawRight)
+    {
+        if (!_isWebReady || _webView.CoreWebView2 is null) return;
+
+        var lp = NormalizeWatchPath(rawLeft);
+        var rp = NormalizeWatchPath(rawRight);
+        var hasLeft = !string.IsNullOrEmpty(lp) && File.Exists(lp);
+        var hasRight = !string.IsNullOrEmpty(rp) && File.Exists(rp);
+
+        if (hasLeft && hasRight)
+        {
+            var jsonA = EncodeFileItemJson(lp!);
+            var jsonB = EncodeFileItemJson(rp!);
+            if (jsonA is null || jsonB is null) return;
+            _watchedLeftPath = lp;
+            _watchedRightPath = rp;
+            if (_lastLoadedSignatures.TryGetValue(lp!, out var sigA)) _watchedLeftBaseline = sigA;
+            if (_lastLoadedSignatures.TryGetValue(rp!, out var sigB)) _watchedRightBaseline = sigB;
+            _lastNotifiedToken = null;
+            SyncFileWatchTimerState();
+            _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.NativeHost.loadNativePair({jsonA}, {jsonB}, true);");
+        }
+        else if (hasLeft)
+        {
+            var jsonA = EncodeFileItemJson(lp!);
+            if (jsonA is null) return;
+            _watchedLeftPath = lp;
+            if (_lastLoadedSignatures.TryGetValue(lp!, out var sigA)) _watchedLeftBaseline = sigA;
+            _lastNotifiedToken = null;
+            SyncFileWatchTimerState();
+            _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.NativeHost.loadNativeItem('left', {jsonA}, true);");
+        }
+        else if (hasRight)
+        {
+            var jsonB = EncodeFileItemJson(rp!);
+            if (jsonB is null) return;
+            _watchedRightPath = rp;
+            if (_lastLoadedSignatures.TryGetValue(rp!, out var sigB)) _watchedRightBaseline = sigB;
+            _lastNotifiedToken = null;
+            SyncFileWatchTimerState();
+            _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.NativeHost.loadNativeItem('right', {jsonB}, true);");
+        }
+        else if (!string.IsNullOrEmpty(lp) || !string.IsNullOrEmpty(rp))
+        {
+            MessageBox.Show(this, "无法刷新文件：原路径文件不存在或已被移动。", "刷新提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void SyncFileWatchTimerState()
+    {
+        var shouldWatch = _watchedLeftPath is not null || _watchedRightPath is not null;
+        if (shouldWatch)
+        {
+            if (!_fileWatchTimer.Enabled)
+            {
+                _fileWatchTimer.Start();
+            }
+        }
+        else
+        {
+            if (_fileWatchTimer.Enabled)
+            {
+                _fileWatchTimer.Stop();
+            }
+            CancelPendingSettle();
+        }
+    }
+
+    private void CancelPendingSettle()
+    {
+        _activeSettleId++;
+        _isSettleInFlight = false;
+        _inFlightProbeLeft = null;
+        _inFlightProbeRight = null;
+    }
+
+    private static (FileSignature? EffectiveSig, bool Changed) ProbeSide(
+        string? path,
+        FileSignature? baseline,
+        ref int zeroStreak,
+        ref long zeroLastCheckTickMs,
+        long nowTickMs)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            zeroStreak = 0;
+            zeroLastCheckTickMs = 0;
+            return (null, false);
+        }
+
+        var sigOpt = StatFileSignature(path);
+        if (sigOpt is not FileSignature sig)
+        {
+            // Ignore transient missing state during atomic delete + rename save
+            return (null, false);
+        }
+
+        if (sig.Size == 0 && sig != baseline)
+        {
+            if (zeroStreak == 0)
+            {
+                zeroStreak = 1;
+                zeroLastCheckTickMs = nowTickMs;
+                return (null, false);
+            }
+            if (nowTickMs - zeroLastCheckTickMs >= 500)
+            {
+                zeroStreak++;
+                zeroLastCheckTickMs = nowTickMs;
+            }
+            if (zeroStreak < 2)
+            {
+                return (null, false);
+            }
+            return (sig, true);
+        }
+
+        zeroStreak = sig.Size == 0 ? 1 : 0;
+        zeroLastCheckTickMs = 0;
+        return (sig, sig != baseline);
+    }
+
+    private static string BuildRevisionToken(
+        string? leftPath,
+        FileSignature? leftSig,
+        string? rightPath,
+        FileSignature? rightSig)
+    {
+        var lPart = !string.IsNullOrEmpty(leftPath) && leftSig is FileSignature ls
+            ? $"{ls.MtimeMs}:{ls.Size}"
+            : "none";
+        var rPart = !string.IsNullOrEmpty(rightPath) && rightSig is FileSignature rs
+            ? $"{rs.MtimeMs}:{rs.Size}"
+            : "none";
+        return $"L:{lPart}|R:{rPart}";
+    }
+
+    private static string FormatMtimeText(long mtimeMs)
+    {
+        try
+        {
+            return DateTimeOffset
+                .FromUnixTimeMilliseconds(mtimeMs)
+                .LocalDateTime
+                .ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private void ProbeWatchedFiles()
+    {
+        if (!_isWebReady || _webView.CoreWebView2 is null) return;
+        if (_watchedLeftPath is null && _watchedRightPath is null) return;
+
+        var nowTickMs = Environment.TickCount64;
+        var leftRes = ProbeSide(
+            _watchedLeftPath,
+            _watchedLeftBaseline,
+            ref _leftZeroSizeStreak,
+            ref _leftZeroLastCheckTickMs,
+            nowTickMs
+        );
+        var rightRes = ProbeSide(
+            _watchedRightPath,
+            _watchedRightBaseline,
+            ref _rightZeroSizeStreak,
+            ref _rightZeroLastCheckTickMs,
+            nowTickMs
+        );
+
+        if (!leftRes.Changed && !rightRes.Changed)
+        {
+            CancelPendingSettle();
+            var leftAtBase = _watchedLeftPath is null
+                || (leftRes.EffectiveSig is not null && leftRes.EffectiveSig == _watchedLeftBaseline);
+            var rightAtBase = _watchedRightPath is null
+                || (rightRes.EffectiveSig is not null && rightRes.EffectiveSig == _watchedRightBaseline);
+            if (leftAtBase && rightAtBase)
+            {
+                _lastNotifiedToken = null;
+            }
+            return;
+        }
+
+        var candidateToken = BuildRevisionToken(
+            _watchedLeftPath,
+            leftRes.EffectiveSig,
+            _watchedRightPath,
+            rightRes.EffectiveSig
+        );
+        if (candidateToken == _lastNotifiedToken)
+        {
+            return;
+        }
+
+        if (_isSettleInFlight
+            && _inFlightProbeLeft == leftRes.EffectiveSig
+            && _inFlightProbeRight == rightRes.EffectiveSig)
+        {
+            return;
+        }
+
+        ScheduleSettleVerification(leftRes.EffectiveSig, rightRes.EffectiveSig);
+    }
+
+    private void ScheduleSettleVerification(FileSignature? probeLeftSig, FileSignature? probeRightSig)
+    {
+        CancelPendingSettle();
+        var capturedGen = _watchGeneration;
+        var settleId = ++_activeSettleId;
+        _isSettleInFlight = true;
+        _inFlightProbeLeft = probeLeftSig;
+        _inFlightProbeRight = probeRightSig;
+
+        _ = RunSettleDelayAsync(capturedGen, settleId, probeLeftSig, probeRightSig);
+    }
+
+    private async Task RunSettleDelayAsync(
+        long capturedGen,
+        long settleId,
+        FileSignature? probeLeftSig,
+        FileSignature? probeRightSig)
+    {
+        await Task.Delay(350).ConfigureAwait(false);
+        SafeInvoke(() => CompleteSettleVerification(capturedGen, settleId, probeLeftSig, probeRightSig));
+    }
+
+    private void CompleteSettleVerification(
+        long capturedGen,
+        long settleId,
+        FileSignature? probeLeftSig,
+        FileSignature? probeRightSig)
+    {
+        if (capturedGen != _watchGeneration || settleId != _activeSettleId) return;
+        _isSettleInFlight = false;
+
+        if (!_isWebReady || _webView.CoreWebView2 is null) return;
+        if (_watchedLeftPath is null && _watchedRightPath is null) return;
+
+        FileSignature? settledLeft = null;
+        if (!string.IsNullOrEmpty(_watchedLeftPath))
+        {
+            var sig = StatFileSignature(_watchedLeftPath);
+            if (sig is FileSignature sl && !(sl.Size == 0 && sl != _watchedLeftBaseline && _leftZeroSizeStreak < 2))
+            {
+                settledLeft = sl;
+            }
+        }
+
+        FileSignature? settledRight = null;
+        if (!string.IsNullOrEmpty(_watchedRightPath))
+        {
+            var sig = StatFileSignature(_watchedRightPath);
+            if (sig is FileSignature sr && !(sr.Size == 0 && sr != _watchedRightBaseline && _rightZeroSizeStreak < 2))
+            {
+                settledRight = sr;
+            }
+        }
+
+        if (settledLeft != probeLeftSig || settledRight != probeRightSig)
+        {
+            var leftStillChanged = _watchedLeftPath is not null
+                && settledLeft is not null
+                && settledLeft != _watchedLeftBaseline;
+            var rightStillChanged = _watchedRightPath is not null
+                && settledRight is not null
+                && settledRight != _watchedRightBaseline;
+            if (leftStillChanged || rightStillChanged)
+            {
+                ScheduleSettleVerification(settledLeft, settledRight);
+            }
+            return;
+        }
+
+        var leftChanged = _watchedLeftPath is not null
+            && settledLeft is not null
+            && settledLeft != _watchedLeftBaseline;
+        var rightChanged = _watchedRightPath is not null
+            && settledRight is not null
+            && settledRight != _watchedRightBaseline;
+        if (!leftChanged && !rightChanged) return;
+
+        var revisionToken = BuildRevisionToken(_watchedLeftPath, settledLeft, _watchedRightPath, settledRight);
+        if (revisionToken == _lastNotifiedToken) return;
+        _lastNotifiedToken = revisionToken;
+
+        var payload = new JsonObject
+        {
+            ["leftChanged"] = leftChanged,
+            ["rightChanged"] = rightChanged,
+            ["leftName"] = !string.IsNullOrEmpty(_watchedLeftPath) ? Path.GetFileName(_watchedLeftPath) : "",
+            ["rightName"] = !string.IsNullOrEmpty(_watchedRightPath) ? Path.GetFileName(_watchedRightPath) : "",
+            ["leftMtimeText"] = settledLeft is FileSignature fsl ? FormatMtimeText(fsl.MtimeMs) : "",
+            ["rightMtimeText"] = settledRight is FileSignature fsr ? FormatMtimeText(fsr.MtimeMs) : "",
+            ["revisionToken"] = revisionToken,
+        };
+        var jsonStr = payload.ToJsonString();
+        _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.NativeHost && window.NativeHost.notifyFilesChanged({jsonStr});");
     }
 
     // =========================================================

@@ -38,6 +38,10 @@
     showMinimap: true,
     sheetColConfigs: new Map(), // sheetIdx -> { order: number[], hidden: Set<number>, ignored: Set<number> }
     gotoSide: 'right', // 'right' | 'left'
+    hasPendingDiskUpdate: false,
+    autoReloadOnChange: false,
+    latestWatchToken: '',
+    dismissedWatchToken: '',
   };
 
   // DOM References
@@ -144,6 +148,13 @@
     gotoLineInput: document.getElementById('gotoLineInput'),
     gotoConfirmBtn: document.getElementById('gotoConfirmBtn'),
     gotoFeedback: document.getElementById('gotoFeedback'),
+    fileChangedModal: document.getElementById('fileChangedModal'),
+    closeFileChangedModalBtn: document.getElementById('closeFileChangedModalBtn'),
+    fileChangedList: document.getElementById('fileChangedList'),
+    autoReloadSessionToggle: document.getElementById('autoReloadSessionToggle'),
+    deferReloadBtn: document.getElementById('deferReloadBtn'),
+    confirmReloadBtn: document.getElementById('confirmReloadBtn'),
+    reloadToast: document.getElementById('reloadToast'),
   };
 
   function escapeHtml(str) {
@@ -233,6 +244,9 @@
       if (side === 'left') state.leftDoc = parsed;
       else state.rightDoc = parsed;
       updateSlotUI(side, parsed);
+      clearDiskUpdateState();
+      lastSentWatchSignature = null;
+      updateReloadBtnVisibility();
       state.activeSheetIndex = 0;
       state.customColWidths.clear();
       state.sheetColConfigs.clear();
@@ -255,6 +269,9 @@
       state.rightDoc = docB;
       updateSlotUI('left', docA);
       updateSlotUI('right', docB);
+      clearDiskUpdateState();
+      lastSentWatchSignature = null;
+      updateReloadBtnVisibility();
       state.activeSheetIndex = 0;
       state.customColWidths.clear();
       state.sheetColConfigs.clear();
@@ -853,7 +870,10 @@
     const scrollerRect = primary.getBoundingClientRect();
     if (scrollerRect.height <= 0) return null;
 
-    const scrollTop = primary.scrollTop;
+    const scrollTop =
+      primary.scrollTop === 0 && secondary && secondary.scrollTop > 0
+        ? (primary.scrollTop = secondary.scrollTop)
+        : primary.scrollTop;
     const scrollLeft = primary.scrollLeft;
     const secondaryScrollLeft = secondary ? secondary.scrollLeft : null;
 
@@ -985,21 +1005,31 @@
       }
     }
 
+    let nextTop;
     if (targetEl) {
       const curOffset =
         targetEl.getBoundingClientRect().top - primary.getBoundingClientRect().top;
-      primary.scrollTop = Math.max(0, primary.scrollTop + (curOffset - anchor.offsetTop));
+      nextTop = Math.max(0, primary.scrollTop + (curOffset - anchor.offsetTop));
     } else {
-      primary.scrollTop = Math.max(0, anchor.scrollTop || 0);
+      nextTop = Math.max(0, anchor.scrollTop || 0);
     }
 
-    primary.scrollLeft = Math.max(0, anchor.scrollLeft || 0);
+    const nextLeft = Math.max(0, anchor.scrollLeft || 0);
+    if (typeof primary.scrollTo === 'function') {
+      primary.scrollTo({ top: nextTop, left: nextLeft, behavior: 'instant' });
+    }
+    primary.scrollTop = nextTop;
+    primary.scrollLeft = nextLeft;
     if (secondary) {
-      secondary.scrollTop = primary.scrollTop;
-      secondary.scrollLeft = Math.max(
+      const secLeft = Math.max(
         0,
-        anchor.secondaryScrollLeft != null ? anchor.secondaryScrollLeft : anchor.scrollLeft || 0
+        anchor.secondaryScrollLeft != null ? anchor.secondaryScrollLeft : nextLeft
       );
+      if (typeof secondary.scrollTo === 'function') {
+        secondary.scrollTo({ top: primary.scrollTop, left: secLeft, behavior: 'instant' });
+      }
+      secondary.scrollTop = primary.scrollTop;
+      secondary.scrollLeft = secLeft;
     }
 
     if (global.DiffMinimap) {
@@ -2462,7 +2492,7 @@
     }
     const pasteOpen = el.pasteModal && !el.pasteModal.classList.contains('hidden');
     const historyOpen = el.historyModal && !el.historyModal.classList.contains('hidden');
-    if (pasteOpen || historyOpen) return;
+    if (pasteOpen || historyOpen || isFileChangedModalOpen()) return;
 
     if (el.colManagerPopover) el.colManagerPopover.classList.add('hidden');
     closeColContextMenu();
@@ -3196,15 +3226,114 @@
     }
   }
 
+  let lastSentWatchSignature = null;
+  let reloadToastFadeTimer = 0;
+  let reloadToastHideTimer = 0;
+
+  function isFileChangedModalOpen() {
+    return Boolean(el.fileChangedModal && !el.fileChangedModal.classList.contains('hidden'));
+  }
+
+  function hideFileChangedModal() {
+    if (el.fileChangedModal) {
+      el.fileChangedModal.classList.add('hidden');
+    }
+  }
+
+  function syncReloadBtnBadge() {
+    if (!el.reloadFilesBtn) return;
+    if (state.hasPendingDiskUpdate) {
+      el.reloadFilesBtn.classList.add('has-disk-update');
+      el.reloadFilesBtn.textContent = '↻ 刷新 (有更新)';
+    } else {
+      el.reloadFilesBtn.classList.remove('has-disk-update');
+      el.reloadFilesBtn.textContent = '↻ 刷新';
+    }
+  }
+
+  function clearDiskUpdateState() {
+    state.hasPendingDiskUpdate = false;
+    state.latestWatchToken = '';
+    state.dismissedWatchToken = '';
+    hideFileChangedModal();
+    syncReloadBtnBadge();
+  }
+
+  function deferReload() {
+    if (state.latestWatchToken) {
+      state.dismissedWatchToken = state.latestWatchToken;
+    }
+    hideFileChangedModal();
+    syncReloadBtnBadge();
+  }
+
+  function triggerDiskReload(fromConfirmModal) {
+    if (fromConfirmModal && el.autoReloadSessionToggle) {
+      state.autoReloadOnChange = Boolean(el.autoReloadSessionToggle.checked);
+    }
+    state.dismissedWatchToken = '';
+    hideFileChangedModal();
+    const leftPath = (state.leftDoc && state.leftDoc.filePath) || null;
+    const rightPath = (state.rightDoc && state.rightDoc.filePath) || null;
+    if (hasNativeBridge() && (leftPath || rightPath)) {
+      postNativeMessage({
+        action: 'reloadPaths',
+        leftPath,
+        rightPath,
+      });
+    }
+  }
+
+  function showReloadToast(message) {
+    if (!el.reloadToast) return;
+    clearTimeout(reloadToastFadeTimer);
+    clearTimeout(reloadToastHideTimer);
+    el.reloadToast.textContent = message || '已自动刷新外部更新的文件';
+    el.reloadToast.classList.remove('hidden', 'is-fading');
+    reloadToastFadeTimer = setTimeout(() => {
+      if (el.reloadToast) {
+        el.reloadToast.classList.add('is-fading');
+      }
+    }, 2050);
+    reloadToastHideTimer = setTimeout(() => {
+      if (el.reloadToast) {
+        el.reloadToast.classList.add('hidden');
+        el.reloadToast.classList.remove('is-fading');
+      }
+    }, 2400);
+  }
+
+  function syncWatchedPathsToNative(forceResend) {
+    if (!hasNativeBridge()) return;
+    const isHome =
+      !state.leftDoc ||
+      !state.rightDoc ||
+      !el.diffRenderRoot ||
+      el.diffRenderRoot.classList.contains('hidden');
+    const leftPath = isHome ? null : (state.leftDoc && state.leftDoc.filePath) || null;
+    const rightPath = isHome ? null : (state.rightDoc && state.rightDoc.filePath) || null;
+    const sig = isHome ? '__HOME__' : `${leftPath || ''}||${rightPath || ''}`;
+    if (!forceResend && sig === lastSentWatchSignature) {
+      return;
+    }
+    lastSentWatchSignature = sig;
+    postNativeMessage({
+      action: 'watchPaths',
+      leftPath,
+      rightPath,
+    });
+  }
+
   function updateReloadBtnVisibility() {
     const canReloadDisk = Boolean(
       hasNativeBridge() &&
-        state.leftDoc &&
-        state.rightDoc &&
-        state.leftDoc.filePath &&
-        state.rightDoc.filePath
+        ((state.leftDoc && state.leftDoc.filePath) ||
+          (state.rightDoc && state.rightDoc.filePath))
     );
-    el.reloadFilesBtn.classList.toggle('hidden', !canReloadDisk);
+    if (el.reloadFilesBtn) {
+      el.reloadFilesBtn.classList.toggle('hidden', !canReloadDisk);
+      syncReloadBtnBadge();
+    }
   }
 
   function getSearchPlaceholder(mode) {
@@ -3460,6 +3589,8 @@
         colConfigs: serializeSheetColConfigs(),
       });
     }
+
+    syncWatchedPathsToNative(false);
   }
 
   // =========================================================
@@ -3610,6 +3741,9 @@
     state.rightDoc = rightDoc;
     updateSlotUI('left', leftDoc);
     updateSlotUI('right', rightDoc);
+    clearDiskUpdateState();
+    lastSentWatchSignature = null;
+    updateReloadBtnVisibility();
     state.activeSheetIndex = 0;
     state.customColWidths.clear();
     state.sheetColConfigs.clear();
@@ -3668,6 +3802,7 @@
   function showHomeView() {
     state.pinnedContextAnchor = null;
     lastSearchOriginAnchor = null;
+    clearDiskUpdateState();
     closeGotoLinePopover();
     if (el.gotoLineBtn) el.gotoLineBtn.disabled = true;
     el.diffRenderRoot.classList.add('hidden');
@@ -3677,6 +3812,7 @@
     el.sheetsBar.classList.add('hidden');
     if (global.DiffMinimap) global.DiffMinimap.hide();
     el.welcomeState.classList.remove('hidden');
+    syncWatchedPathsToNative(true);
     refreshHistoryViews();
   }
 
@@ -3962,11 +4098,14 @@ html, body { overflow: auto !important; height: auto !important; }
       const tmp = state.leftDoc;
       state.leftDoc = state.rightDoc;
       state.rightDoc = tmp;
+      clearDiskUpdateState();
+      lastSentWatchSignature = null;
       state.sheetColConfigs.clear();
       state.pinnedContextAnchor = null;
       lastSearchOriginAnchor = null;
       updateSlotUI('left', state.leftDoc);
       updateSlotUI('right', state.rightDoc);
+      updateReloadBtnVisibility();
       if (state.leftDoc && state.rightDoc) {
         recomputeAndRender(true, true, { autoFocusFirst: Boolean(state.searchQuery) });
       }
@@ -4195,9 +4334,34 @@ html, body { overflow: auto !important; height: auto !important; }
 
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        if (isFileChangedModalOpen()) {
+          e.preventDefault();
+          e.stopPropagation();
+          deferReload();
+          return;
+        }
         el.colManagerPopover.classList.add('hidden');
         closeColContextMenu();
         closeGotoLinePopover();
+      } else if (
+        e.key === 'Enter' &&
+        !e.isComposing &&
+        isFileChangedModalOpen() &&
+        !(el.pasteModal && !el.pasteModal.classList.contains('hidden')) &&
+        !(el.historyModal && !el.historyModal.classList.contains('hidden'))
+      ) {
+        if (
+          document.activeElement === el.deferReloadBtn ||
+          document.activeElement === el.closeFileChangedModalBtn
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          deferReload();
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        triggerDiskReload(true);
       }
     });
 
@@ -4437,7 +4601,7 @@ html, body { overflow: auto !important; height: auto !important; }
         if (!e.altKey && !e.shiftKey && e.code === 'KeyF') {
           const pasteOpen = el.pasteModal && !el.pasteModal.classList.contains('hidden');
           const historyOpen = el.historyModal && !el.historyModal.classList.contains('hidden');
-          if (!pasteOpen && !historyOpen) {
+          if (!pasteOpen && !historyOpen && !isFileChangedModalOpen()) {
             e.preventDefault();
             global.NativeHost.menuCommand('focusSearch');
             return;
@@ -4446,7 +4610,7 @@ html, body { overflow: auto !important; height: auto !important; }
         if (!e.altKey && !e.shiftKey && e.code === 'KeyL') {
           const pasteOpen = el.pasteModal && !el.pasteModal.classList.contains('hidden');
           const historyOpen = el.historyModal && !el.historyModal.classList.contains('hidden');
-          if (!pasteOpen && !historyOpen) {
+          if (!pasteOpen && !historyOpen && !isFileChangedModalOpen()) {
             e.preventDefault();
             global.NativeHost.menuCommand('gotoLine');
             return;
@@ -4586,7 +4750,7 @@ html, body { overflow: auto !important; height: auto !important; }
           return;
         }
       }
-      if (isEditingField) return;
+      if (isEditingField || isFileChangedModalOpen()) return;
       if (e.key === '[') {
         e.preventDefault();
         jumpToDiff(-1);
@@ -4638,6 +4802,9 @@ html, body { overflow: auto !important; height: auto !important; }
       state.rightDoc = buildDocFromPastedText(el.pasteRightArea.value, '新稿片段', fmt);
       updateSlotUI('left', state.leftDoc);
       updateSlotUI('right', state.rightDoc);
+      clearDiskUpdateState();
+      lastSentWatchSignature = null;
+      updateReloadBtnVisibility();
       state.activeSheetIndex = 0;
       state.customColWidths.clear();
       state.sheetColConfigs.clear();
@@ -4657,20 +4824,27 @@ html, body { overflow: auto !important; height: auto !important; }
     });
 
     el.reloadFilesBtn.addEventListener('click', () => {
-      if (
-        hasNativeBridge() &&
-        state.leftDoc &&
-        state.rightDoc &&
-        state.leftDoc.filePath &&
-        state.rightDoc.filePath
-      ) {
-        postNativeMessage({
-          action: 'reloadPaths',
-          leftPath: state.leftDoc.filePath,
-          rightPath: state.rightDoc.filePath,
-        });
-      }
+      triggerDiskReload(false);
     });
+
+    if (el.closeFileChangedModalBtn) {
+      el.closeFileChangedModalBtn.addEventListener('click', deferReload);
+    }
+    if (el.deferReloadBtn) {
+      el.deferReloadBtn.addEventListener('click', deferReload);
+    }
+    if (el.confirmReloadBtn) {
+      el.confirmReloadBtn.addEventListener('click', () => {
+        triggerDiskReload(true);
+      });
+    }
+    if (el.fileChangedModal) {
+      el.fileChangedModal.addEventListener('click', (e) => {
+        if (e.target === el.fileChangedModal) {
+          deferReload();
+        }
+      });
+    }
 
     function openHistoryModal() {
       refreshHistoryViews();
@@ -4757,36 +4931,16 @@ html, body { overflow: auto !important; height: auto !important; }
   }
 
   global.NativeHost = {
-    async loadNativeItem(side, item) {
+    async loadNativeItem(side, item, preserveViewPosition) {
       if (!item) return;
       try {
+        const prevSheet = state.activeSheetIndex;
         const doc = await hydrateNativeItem(item);
         if (side === 'left') state.leftDoc = doc;
         else state.rightDoc = doc;
         updateSlotUI(side, doc);
-        state.activeSheetIndex = 0;
-        state.customColWidths.clear();
-        state.sheetColConfigs.clear();
-        state.keyColValue = 'auto';
-        state.expandedHunks.clear();
-        state.pinnedContextAnchor = null;
-        lastSearchOriginAnchor = null;
-        if (state.leftDoc && state.rightDoc) {
-          recomputeAndRender(true, true, { autoFocusFirst: Boolean(state.searchQuery) });
-        }
-      } catch (err) {
-        alert(`解析文件 "${item.fileName}" 失败：\n${err.message || err}`);
-      }
-    },
-
-    async loadNativePair(itemA, itemB, preserveViewPosition) {
-      try {
-        const prevSheet = state.activeSheetIndex;
-        const [docA, docB] = await Promise.all([hydrateNativeItem(itemA), hydrateNativeItem(itemB)]);
-        state.leftDoc = docA;
-        state.rightDoc = docB;
-        updateSlotUI('left', docA);
-        updateSlotUI('right', docB);
+        clearDiskUpdateState();
+        lastSentWatchSignature = null;
         if (!preserveViewPosition) {
           state.activeSheetIndex = 0;
           state.customColWidths.clear();
@@ -4795,18 +4949,83 @@ html, body { overflow: auto !important; height: auto !important; }
           state.expandedHunks.clear();
           state.pinnedContextAnchor = null;
           lastSearchOriginAnchor = null;
-        } else if (docA.sheets || docB.sheets) {
-          const maxSh = Math.max((docA.sheets || []).length, (docB.sheets || []).length);
-          state.activeSheetIndex = Math.min(prevSheet, Math.max(0, maxSh - 1));
+        } else if (
+          (state.leftDoc && state.leftDoc.sheets) ||
+          (state.rightDoc && state.rightDoc.sheets)
+        ) {
+          const pairedCount =
+            state.leftDoc &&
+            state.rightDoc &&
+            state.leftDoc.kind === 'table' &&
+            state.rightDoc.kind === 'table'
+              ? buildPairedSheets(state.leftDoc, state.rightDoc).length
+              : Math.max(
+                  ((state.leftDoc && state.leftDoc.sheets) || []).length,
+                  ((state.rightDoc && state.rightDoc.sheets) || []).length
+                );
+          state.activeSheetIndex = Math.min(prevSheet, Math.max(0, pairedCount - 1));
+        }
+        updateReloadBtnVisibility();
+        if (state.leftDoc && state.rightDoc) {
+          recomputeAndRender(
+            true,
+            true,
+            preserveViewPosition
+              ? {
+                  preserveViewport: true,
+                  autoFocusFirst: false,
+                  preserveHitIndex: getActiveSearchHitIndex(),
+                }
+              : { autoFocusFirst: Boolean(state.searchQuery) }
+          );
+        }
+      } catch (err) {
+        alert(`解析文件 "${item.fileName}" 失败：\n${err.message || err}`);
+      }
+    },
+
+    async loadNativePair(itemA, itemB, preserveViewPosition) {
+      if (!itemA && itemB && preserveViewPosition && state.leftDoc) {
+        return this.loadNativeItem('right', itemB, true);
+      }
+      if (itemA && !itemB && preserveViewPosition && state.rightDoc) {
+        return this.loadNativeItem('left', itemA, true);
+      }
+      try {
+        const prevSheet = state.activeSheetIndex;
+        const [docA, docB] = await Promise.all([hydrateNativeItem(itemA), hydrateNativeItem(itemB)]);
+        state.leftDoc = docA;
+        state.rightDoc = docB;
+        updateSlotUI('left', docA);
+        updateSlotUI('right', docB);
+        clearDiskUpdateState();
+        lastSentWatchSignature = null;
+        if (!preserveViewPosition) {
+          state.activeSheetIndex = 0;
+          state.customColWidths.clear();
+          state.sheetColConfigs.clear();
+          state.keyColValue = 'auto';
+          state.expandedHunks.clear();
+          state.pinnedContextAnchor = null;
+          lastSearchOriginAnchor = null;
+        } else if ((docA && docA.sheets) || (docB && docB.sheets)) {
+          const pairedCount =
+            docA && docB && docA.kind === 'table' && docB.kind === 'table'
+              ? buildPairedSheets(docA, docB).length
+              : Math.max(
+                  ((docA && docA.sheets) || []).length,
+                  ((docB && docB.sheets) || []).length
+                );
+          state.activeSheetIndex = Math.min(prevSheet, Math.max(0, pairedCount - 1));
         }
         el.historyModal.classList.add('hidden');
+        updateReloadBtnVisibility();
         recomputeAndRender(
           true,
           true,
           preserveViewPosition
             ? {
-                preserveViewport: !state.searchQuery,
-                fallbackAnchorOnZeroHits: true,
+                preserveViewport: true,
                 autoFocusFirst: false,
                 preserveHitIndex: getActiveSearchHitIndex(),
               }
@@ -4814,6 +5033,79 @@ html, body { overflow: auto !important; height: auto !important; }
         );
       } catch (err) {
         alert(`文件解析失败：\n${err.message || err}`);
+      }
+    },
+
+    notifyFilesChanged(payload) {
+      if (!payload || typeof payload !== 'object') return;
+      if (
+        !state.leftDoc ||
+        !state.rightDoc ||
+        !el.diffRenderRoot ||
+        el.diffRenderRoot.classList.contains('hidden')
+      ) {
+        return;
+      }
+      if (!payload.leftChanged && !payload.rightChanged) {
+        return;
+      }
+
+      state.hasPendingDiskUpdate = true;
+      updateReloadBtnVisibility();
+      syncReloadBtnBadge();
+
+      if (state.autoReloadOnChange === true) {
+        triggerDiskReload(false);
+        showReloadToast('已自动刷新外部更新的文件');
+        return;
+      }
+
+      if (payload.revisionToken && payload.revisionToken === state.dismissedWatchToken) {
+        return;
+      }
+
+      state.latestWatchToken = payload.revisionToken || '';
+
+      if (el.fileChangedList) {
+        let itemsHtml = '';
+        if (payload.leftChanged) {
+          const lName =
+            payload.leftName || (state.leftDoc && state.leftDoc.fileName) || '基准文件';
+          const lPath = (state.leftDoc && state.leftDoc.filePath) || lName;
+          const lTime = payload.leftMtimeText ? `已更新 · ${payload.leftMtimeText}` : '已更新';
+          itemsHtml += `<div class="file-changed-item">
+            <span class="slot-tag left">基准 (左)</span>
+            <span class="file-changed-name" title="${escapeHtml(lPath)}">${escapeHtml(lName)}</span>
+            <span class="file-changed-time">${escapeHtml(lTime)}</span>
+          </div>`;
+        }
+        if (payload.rightChanged) {
+          const rName =
+            payload.rightName || (state.rightDoc && state.rightDoc.fileName) || '对比文件';
+          const rPath = (state.rightDoc && state.rightDoc.filePath) || rName;
+          const rTime = payload.rightMtimeText ? `已更新 · ${payload.rightMtimeText}` : '已更新';
+          itemsHtml += `<div class="file-changed-item">
+            <span class="slot-tag right">对比 (右)</span>
+            <span class="file-changed-name" title="${escapeHtml(rPath)}">${escapeHtml(rName)}</span>
+            <span class="file-changed-time">${escapeHtml(rTime)}</span>
+          </div>`;
+        }
+        el.fileChangedList.innerHTML = itemsHtml;
+      }
+
+      const wasAlreadyOpen = isFileChangedModalOpen();
+      if (!wasAlreadyOpen && el.autoReloadSessionToggle) {
+        el.autoReloadSessionToggle.checked = Boolean(state.autoReloadOnChange);
+      }
+
+      if (el.fileChangedModal) {
+        el.fileChangedModal.classList.remove('hidden');
+        const otherModalOpen =
+          (el.pasteModal && !el.pasteModal.classList.contains('hidden')) ||
+          (el.historyModal && !el.historyModal.classList.contains('hidden'));
+        if (!otherModalOpen && !wasAlreadyOpen && el.confirmReloadBtn) {
+          el.confirmReloadBtn.focus();
+        }
       }
     },
 

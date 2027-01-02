@@ -550,6 +550,11 @@ final class DropAwareWebView: WKWebView {
 
 // MARK: - Main Application Controller
 final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    private struct FileSignature: Equatable {
+        let mtimeMs: Int64
+        let size: Int64
+    }
+
     var window: NSWindow!
     var webView: DropAwareWebView!
     private var recentSubmenu: NSMenu!
@@ -558,6 +563,33 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
     private var pendingOpenURLs: [URL] = []
     private var historyEntries: [[String: Any]] = []
     private let maxUnpinnedHistory = 40
+
+    // External File Change Watcher State (Hybrid 1.2s Stat + Focus Check + 350ms Settle Guard)
+    private var watchedLeftPath: String?
+    private var watchedRightPath: String?
+    private var watchedLeftBaseline: FileSignature?
+    private var watchedRightBaseline: FileSignature?
+    private var lastLoadedSignatures: [String: FileSignature] = [:]
+    private var lastNotifiedToken: String?
+    private var fileWatchTimer: Timer?
+    private var pendingSettleWorkItem: DispatchWorkItem?
+    private var inFlightProbeLeft: FileSignature?
+    private var inFlightProbeRight: FileSignature?
+    private var isSettleInFlight = false
+    private var watchGeneration: UInt64 = 0
+    private var leftZeroSizeStreak = 0
+    private var rightZeroSizeStreak = 0
+    private var leftZeroLastCheckTime: TimeInterval = 0
+    private var rightZeroLastCheckTime: TimeInterval = 0
+    private var lastFocusProbeTime: TimeInterval = 0
+
+    private lazy var mtimeFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = .autoupdatingCurrent
+        fmt.dateFormat = "HH:mm:ss"
+        return fmt
+    }()
 
     private lazy var supportDir: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -581,6 +613,7 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         setupMainMenu()
         rebuildRecentMenu()
         setupMainWindow()
+        setupFileWatchFocusObservers()
         updater.hostWindow = window
         updater.onUpdateDetected = { [weak self] info in
             self?.notifyWebUpdateBadge(info.tagName)
@@ -612,6 +645,11 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopFileWatchTimer()
+        NotificationCenter.default.removeObserver(self)
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -1034,9 +1072,11 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
             presentError("无法读取文件: \(url.path)")
             return nil
         }
+        let normalizedPath = url.path
+        recordLoadedFileBaseline(path: normalizedPath, fallbackByteCount: Int64(data.count))
         return [
             "fileName": url.lastPathComponent,
-            "filePath": url.path,
+            "filePath": normalizedPath,
             "base64": data.base64EncodedString()
         ]
     }
@@ -1171,23 +1211,437 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
             if let id = body["id"] as? String {
                 openHistoryById(id)
             }
+        case "watchPaths":
+            let lp = body["leftPath"] as? String
+            let rp = body["rightPath"] as? String
+            updateWatchedPaths(leftPath: lp, rightPath: rp)
         case "reloadPaths":
-            if let lp = body["leftPath"] as? String,
-               let rp = body["rightPath"] as? String {
-                let urlA = URL(fileURLWithPath: lp)
-                let urlB = URL(fileURLWithPath: rp)
-                if let itemA = encodeFileItem(url: urlA),
-                   let itemB = encodeFileItem(url: urlB),
-                   let jsonA = jsonLiteral(for: itemA),
-                   let jsonB = jsonLiteral(for: itemB) {
-                    webView.evaluateJavaScript("window.NativeHost.loadNativePair(\(jsonA), \(jsonB), true);", completionHandler: nil)
-                }
-            }
+            let lp = body["leftPath"] as? String
+            let rp = body["rightPath"] as? String
+            handleReloadPaths(leftPath: lp, rightPath: rp)
         case "showUpdatePrompt":
             updater.presentCachedOrCheck()
         default:
             break
         }
+    }
+
+    // MARK: - External File Change Detection & Reload Bridge
+    private func setupFileWatchFocusObservers() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppOrWindowRegainedFocus),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppOrWindowRegainedFocus),
+            name: NSWindow.didBecomeKeyNotification,
+            object: window
+        )
+    }
+
+    @objc private func handleAppOrWindowRegainedFocus(_ notification: Notification) {
+        guard watchedLeftPath != nil || watchedRightPath != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastFocusProbeTime >= 0.12 else { return }
+        lastFocusProbeTime = now
+        probeWatchedFiles()
+    }
+
+    private func normalizeWatchPath(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: trimmed).path
+    }
+
+    private func isExistingRegularFile(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && !isDir.boolValue
+    }
+
+    private func statFileSignature(atPath rawPath: String) -> FileSignature? {
+        guard !rawPath.isEmpty else { return nil }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: rawPath) else {
+            return nil
+        }
+        let finalAttrs: [FileAttributeKey: Any]
+        if (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            let resolvedPath = (rawPath as NSString).resolvingSymlinksInPath
+            guard let resolvedAttrs = try? FileManager.default.attributesOfItem(atPath: resolvedPath) else {
+                return nil
+            }
+            finalAttrs = resolvedAttrs
+        } else {
+            finalAttrs = attrs
+        }
+        if (finalAttrs[.type] as? FileAttributeType) == .typeDirectory {
+            return nil
+        }
+        guard let modDate = finalAttrs[.modificationDate] as? Date,
+              let fileSize = (finalAttrs[.size] as? NSNumber)?.int64Value else {
+            return nil
+        }
+        let mtimeMs = Int64((modDate.timeIntervalSince1970 * 1000.0).rounded())
+        return FileSignature(mtimeMs: mtimeMs, size: fileSize)
+    }
+
+    private func recordLoadedFileBaseline(path: String, fallbackByteCount: Int64) {
+        let sig = statFileSignature(atPath: path)
+            ?? FileSignature(mtimeMs: Int64((Date().timeIntervalSince1970 * 1000.0).rounded()), size: fallbackByteCount)
+        lastLoadedSignatures[path] = sig
+        if watchedLeftPath == path {
+            watchedLeftBaseline = sig
+            leftZeroSizeStreak = sig.size == 0 ? 1 : 0
+            leftZeroLastCheckTime = 0
+        }
+        if watchedRightPath == path {
+            watchedRightBaseline = sig
+            rightZeroSizeStreak = sig.size == 0 ? 1 : 0
+            rightZeroLastCheckTime = 0
+        }
+        cancelPendingSettle()
+        watchGeneration &+= 1
+        lastNotifiedToken = nil
+    }
+
+    private func updateWatchedPaths(leftPath rawLeft: String?, rightPath rawRight: String?) {
+        let newLeft = normalizeWatchPath(rawLeft)
+        let newRight = normalizeWatchPath(rawRight)
+
+        let oldLeft = watchedLeftPath
+        let oldRight = watchedRightPath
+        let oldLeftBase = watchedLeftBaseline
+        let oldRightBase = watchedRightBaseline
+
+        func resolveBaseline(
+            for newPath: String?,
+            sameSideOldPath: String?,
+            sameSideOldBase: FileSignature?,
+            oppositeOldPath: String?,
+            oppositeOldBase: FileSignature?
+        ) -> FileSignature? {
+            guard let path = newPath else { return nil }
+            if path == sameSideOldPath, let existing = sameSideOldBase {
+                return existing
+            }
+            if path == oppositeOldPath, let swapped = oppositeOldBase {
+                return swapped
+            }
+            if let loaded = lastLoadedSignatures[path] {
+                return loaded
+            }
+            return statFileSignature(atPath: path)
+        }
+
+        let nextLeftBase = resolveBaseline(
+            for: newLeft,
+            sameSideOldPath: oldLeft,
+            sameSideOldBase: oldLeftBase,
+            oppositeOldPath: oldRight,
+            oppositeOldBase: oldRightBase
+        )
+        let nextRightBase = resolveBaseline(
+            for: newRight,
+            sameSideOldPath: oldRight,
+            sameSideOldBase: oldRightBase,
+            oppositeOldPath: oldLeft,
+            oppositeOldBase: oldLeftBase
+        )
+
+        let pathsChanged = (newLeft != oldLeft) || (newRight != oldRight)
+        watchedLeftPath = newLeft
+        watchedRightPath = newRight
+        watchedLeftBaseline = nextLeftBase
+        watchedRightBaseline = nextRightBase
+
+        if pathsChanged {
+            leftZeroSizeStreak = (nextLeftBase?.size == 0) ? 1 : 0
+            rightZeroSizeStreak = (nextRightBase?.size == 0) ? 1 : 0
+            leftZeroLastCheckTime = 0
+            rightZeroLastCheckTime = 0
+            cancelPendingSettle()
+            watchGeneration &+= 1
+            lastNotifiedToken = nil
+        }
+
+        syncFileWatchTimerState()
+    }
+
+    private func handleReloadPaths(leftPath rawLeft: String?, rightPath rawRight: String?) {
+        let lp = normalizeWatchPath(rawLeft)
+        let rp = normalizeWatchPath(rawRight)
+
+        let hasLeft = (lp != nil) && isExistingRegularFile(lp!)
+        let hasRight = (rp != nil) && isExistingRegularFile(rp!)
+
+        if hasLeft && hasRight {
+            let urlA = URL(fileURLWithPath: lp!)
+            let urlB = URL(fileURLWithPath: rp!)
+            guard let itemA = encodeFileItem(url: urlA),
+                  let itemB = encodeFileItem(url: urlB),
+                  let jsonA = jsonLiteral(for: itemA),
+                  let jsonB = jsonLiteral(for: itemB) else { return }
+            watchedLeftPath = lp
+            watchedRightPath = rp
+            watchedLeftBaseline = lastLoadedSignatures[lp!]
+            watchedRightBaseline = lastLoadedSignatures[rp!]
+            lastNotifiedToken = nil
+            syncFileWatchTimerState()
+            webView.evaluateJavaScript("window.NativeHost.loadNativePair(\(jsonA), \(jsonB), true);", completionHandler: nil)
+        } else if hasLeft {
+            let urlA = URL(fileURLWithPath: lp!)
+            guard let itemA = encodeFileItem(url: urlA),
+                  let jsonA = jsonLiteral(for: itemA) else { return }
+            watchedLeftPath = lp
+            watchedLeftBaseline = lastLoadedSignatures[lp!]
+            lastNotifiedToken = nil
+            syncFileWatchTimerState()
+            webView.evaluateJavaScript("window.NativeHost.loadNativeItem('left', \(jsonA), true);", completionHandler: nil)
+        } else if hasRight {
+            let urlB = URL(fileURLWithPath: rp!)
+            guard let itemB = encodeFileItem(url: urlB),
+                  let jsonB = jsonLiteral(for: itemB) else { return }
+            watchedRightPath = rp
+            watchedRightBaseline = lastLoadedSignatures[rp!]
+            lastNotifiedToken = nil
+            syncFileWatchTimerState()
+            webView.evaluateJavaScript("window.NativeHost.loadNativeItem('right', \(jsonB), true);", completionHandler: nil)
+        } else if lp != nil || rp != nil {
+            presentError("无法刷新文件：原路径文件不存在或已被移动。")
+        }
+    }
+
+    private func syncFileWatchTimerState() {
+        let shouldWatch = (watchedLeftPath != nil) || (watchedRightPath != nil)
+        if shouldWatch {
+            if fileWatchTimer == nil {
+                let timer = Timer(timeInterval: 1.2, repeats: true) { [weak self] _ in
+                    self?.probeWatchedFiles()
+                }
+                timer.tolerance = 0.15
+                RunLoop.main.add(timer, forMode: .common)
+                fileWatchTimer = timer
+            }
+        } else {
+            stopFileWatchTimer()
+        }
+    }
+
+    private func stopFileWatchTimer() {
+        fileWatchTimer?.invalidate()
+        fileWatchTimer = nil
+        cancelPendingSettle()
+    }
+
+    private func cancelPendingSettle() {
+        pendingSettleWorkItem?.cancel()
+        pendingSettleWorkItem = nil
+        isSettleInFlight = false
+        inFlightProbeLeft = nil
+        inFlightProbeRight = nil
+    }
+
+    private func probeSide(
+        path: String?,
+        baseline: FileSignature?,
+        zeroStreak: inout Int,
+        zeroLastCheckTime: inout TimeInterval,
+        nowUptime: TimeInterval
+    ) -> (effectiveSig: FileSignature?, changed: Bool) {
+        guard let path = path, !path.isEmpty else {
+            zeroStreak = 0
+            zeroLastCheckTime = 0
+            return (nil, false)
+        }
+        guard let sig = statFileSignature(atPath: path) else {
+            // Ignore transient missing state during atomic delete + rename save
+            return (nil, false)
+        }
+        if sig.size == 0 && sig != baseline {
+            if zeroStreak == 0 {
+                zeroStreak = 1
+                zeroLastCheckTime = nowUptime
+                return (nil, false)
+            } else if nowUptime - zeroLastCheckTime >= 0.5 {
+                zeroStreak += 1
+                zeroLastCheckTime = nowUptime
+            }
+            if zeroStreak < 2 {
+                return (nil, false)
+            }
+            return (sig, true)
+        }
+        zeroStreak = (sig.size == 0) ? 1 : 0
+        zeroLastCheckTime = 0
+        return (sig, sig != baseline)
+    }
+
+    private func buildRevisionToken(
+        leftPath: String?,
+        leftSig: FileSignature?,
+        rightPath: String?,
+        rightSig: FileSignature?
+    ) -> String {
+        let lPart: String
+        if let lp = leftPath, !lp.isEmpty, let sig = leftSig {
+            lPart = "\(sig.mtimeMs):\(sig.size)"
+        } else {
+            lPart = "none"
+        }
+        let rPart: String
+        if let rp = rightPath, !rp.isEmpty, let sig = rightSig {
+            rPart = "\(sig.mtimeMs):\(sig.size)"
+        } else {
+            rPart = "none"
+        }
+        return "L:\(lPart)|R:\(rPart)"
+    }
+
+    private func formatMtimeText(_ mtimeMs: Int64) -> String {
+        let date = Date(timeIntervalSince1970: Double(mtimeMs) / 1000.0)
+        return mtimeFormatter.string(from: date)
+    }
+
+    private func probeWatchedFiles() {
+        guard isWebReady else { return }
+        guard watchedLeftPath != nil || watchedRightPath != nil else { return }
+
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let leftRes = probeSide(
+            path: watchedLeftPath,
+            baseline: watchedLeftBaseline,
+            zeroStreak: &leftZeroSizeStreak,
+            zeroLastCheckTime: &leftZeroLastCheckTime,
+            nowUptime: nowUptime
+        )
+        let rightRes = probeSide(
+            path: watchedRightPath,
+            baseline: watchedRightBaseline,
+            zeroStreak: &rightZeroSizeStreak,
+            zeroLastCheckTime: &rightZeroLastCheckTime,
+            nowUptime: nowUptime
+        )
+
+        guard leftRes.changed || rightRes.changed else {
+            cancelPendingSettle()
+            let leftAtBase = (watchedLeftPath == nil) || (leftRes.effectiveSig != nil && leftRes.effectiveSig == watchedLeftBaseline)
+            let rightAtBase = (watchedRightPath == nil) || (rightRes.effectiveSig != nil && rightRes.effectiveSig == watchedRightBaseline)
+            if leftAtBase && rightAtBase {
+                lastNotifiedToken = nil
+            }
+            return
+        }
+
+        let candidateToken = buildRevisionToken(
+            leftPath: watchedLeftPath,
+            leftSig: leftRes.effectiveSig,
+            rightPath: watchedRightPath,
+            rightSig: rightRes.effectiveSig
+        )
+        if candidateToken == lastNotifiedToken {
+            return
+        }
+
+        if isSettleInFlight && inFlightProbeLeft == leftRes.effectiveSig && inFlightProbeRight == rightRes.effectiveSig {
+            return
+        }
+
+        scheduleSettleVerification(
+            probeLeftSig: leftRes.effectiveSig,
+            probeRightSig: rightRes.effectiveSig
+        )
+    }
+
+    private func scheduleSettleVerification(probeLeftSig: FileSignature?, probeRightSig: FileSignature?) {
+        cancelPendingSettle()
+        let capturedGen = watchGeneration
+        isSettleInFlight = true
+        inFlightProbeLeft = probeLeftSig
+        inFlightProbeRight = probeRightSig
+
+        let item = DispatchWorkItem { [weak self] in
+            self?.completeSettleVerification(
+                capturedGen: capturedGen,
+                probeLeftSig: probeLeftSig,
+                probeRightSig: probeRightSig
+            )
+        }
+        pendingSettleWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+    }
+
+    private func completeSettleVerification(
+        capturedGen: UInt64,
+        probeLeftSig: FileSignature?,
+        probeRightSig: FileSignature?
+    ) {
+        guard capturedGen == watchGeneration else { return }
+        isSettleInFlight = false
+        pendingSettleWorkItem = nil
+
+        guard isWebReady else { return }
+        guard watchedLeftPath != nil || watchedRightPath != nil else { return }
+
+        let settledLeft: FileSignature? = {
+            guard let lp = watchedLeftPath, !lp.isEmpty else { return nil }
+            guard let sig = statFileSignature(atPath: lp) else { return nil }
+            if sig.size == 0 && sig != watchedLeftBaseline && leftZeroSizeStreak < 2 {
+                return nil
+            }
+            return sig
+        }()
+
+        let settledRight: FileSignature? = {
+            guard let rp = watchedRightPath, !rp.isEmpty else { return nil }
+            guard let sig = statFileSignature(atPath: rp) else { return nil }
+            if sig.size == 0 && sig != watchedRightBaseline && rightZeroSizeStreak < 2 {
+                return nil
+            }
+            return sig
+        }()
+
+        guard settledLeft == probeLeftSig && settledRight == probeRightSig else {
+            let leftStillChanged = (watchedLeftPath != nil) && (settledLeft != nil) && (settledLeft != watchedLeftBaseline)
+            let rightStillChanged = (watchedRightPath != nil) && (settledRight != nil) && (settledRight != watchedRightBaseline)
+            if leftStillChanged || rightStillChanged {
+                scheduleSettleVerification(probeLeftSig: settledLeft, probeRightSig: settledRight)
+            }
+            return
+        }
+
+        let leftChanged = (watchedLeftPath != nil) && (settledLeft != nil) && (settledLeft != watchedLeftBaseline)
+        let rightChanged = (watchedRightPath != nil) && (settledRight != nil) && (settledRight != watchedRightBaseline)
+        guard leftChanged || rightChanged else { return }
+
+        let revisionToken = buildRevisionToken(
+            leftPath: watchedLeftPath,
+            leftSig: settledLeft,
+            rightPath: watchedRightPath,
+            rightSig: settledRight
+        )
+        guard revisionToken != lastNotifiedToken else { return }
+        lastNotifiedToken = revisionToken
+
+        let leftName = watchedLeftPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+        let rightName = watchedRightPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+        let leftMtimeText = settledLeft.map { formatMtimeText($0.mtimeMs) } ?? ""
+        let rightMtimeText = settledRight.map { formatMtimeText($0.mtimeMs) } ?? ""
+
+        let payload: [String: Any] = [
+            "leftChanged": leftChanged,
+            "rightChanged": rightChanged,
+            "leftName": leftName,
+            "rightName": rightName,
+            "leftMtimeText": leftMtimeText,
+            "rightMtimeText": rightMtimeText,
+            "revisionToken": revisionToken
+        ]
+        guard let jsonStr = jsonLiteral(for: payload) else { return }
+        webView.evaluateJavaScript("window.NativeHost && window.NativeHost.notifyFilesChanged(\(jsonStr));", completionHandler: nil)
     }
 
     // MARK: - WKUIDelegate (Native Alert & Fallback File Input)

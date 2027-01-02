@@ -35,7 +35,7 @@
 
       <div class="top-actions">
         <button class="btn btn-update-pill hidden" id="updateAvailableBtn" title="GitHub 已发布新版本，点击查看更新说明并一键升级">⬆ 发现新版本</button>
-        <button class="btn hidden" id="reloadFilesBtn" title="重新从磁盘读取当前两个文件的最新保存内容 (⌘R)">↻ 刷新</button>
+        <button class="btn hidden" id="reloadFilesBtn" title="重新从磁盘读取当前对比文件的最新保存内容 (⌘R)">↻ 刷新</button>
         <button class="btn" id="historyModalBtn" title="查看并一键加载之前的对比历史记录 (⇧⌘H)">
           <span>🕒 历史</span>
           <span class="history-badge-count hidden" id="historyCountBadge">0</span>
@@ -355,8 +355,34 @@
     </div>
   </div>
 
+  <!-- External File Modification Reload Prompt Modal (Beyond Compare style) -->
+  <div class="modal-backdrop hidden" id="fileChangedModal" role="dialog" aria-modal="true" aria-labelledby="fileChangedModalTitle">
+    <div class="modal-card file-changed-card" style="width:min(480px, 90vw);">
+      <div class="modal-header">
+        <span id="fileChangedModalTitle">🔄 检测到外部文件已更新</span>
+        <button type="button" class="btn btn-icon" id="closeFileChangedModalBtn" title="暂不刷新 (Esc)">✕</button>
+      </div>
+      <div class="file-changed-body">
+        <p class="file-changed-lead">当前正在对比的文件已在外部被修改并保存，是否立即重新加载最新内容？</p>
+        <div class="file-changed-list" id="fileChangedList"></div>
+        <div class="file-changed-note">重新加载将保留你当前的滚动位置、工作表、列显示/忽略设置与搜索状态。</div>
+        <label class="file-changed-auto-opt" for="autoReloadSessionToggle">
+          <input type="checkbox" id="autoReloadSessionToggle" />
+          <span>本次会话后续检测到文件更新时自动刷新（不再弹窗）</span>
+        </label>
+      </div>
+      <div class="modal-footer file-changed-footer">
+        <button type="button" class="btn" id="deferReloadBtn">暂不刷新 (Esc)</button>
+        <button type="button" class="btn btn-primary" id="confirmReloadBtn">立即刷新对比</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Column Header Right-Click Context Menu -->
   <div class="col-context-menu hidden" id="colContextMenu"></div>
+
+  <!-- Unobtrusive Auto-Reload Floating Toast -->
+  <div class="reload-toast hidden" id="reloadToast" role="status" aria-live="polite"></div>
 
   <script src="js/zip-xml.js"></script>
   <script src="js/parsers.js"></script>

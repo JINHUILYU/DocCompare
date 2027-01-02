@@ -35,9 +35,10 @@
 - 右侧内置 **全景变更缩略导航条**（全面适配 Excel 表格、Word 文档与 Markdown/代码文本全模式）：左/右双栏微缩展示旧版与新版轮廓、增删改高亮色带、搜索命中刻度以及最右侧高对比度变更刻度轨。
 - 支持**实时视口滑块框定位**、**点击变更色块瞬间直达**、**按住视口框丝滑拖拽快速巡航**，以及**鼠标悬停行号与变更摘要预览气泡**。
 
-### 5. 对比历史记录与磁盘实时重读
+### 5. 对比历史记录、外部修改自动监测与实时重读
+- **外部文件更新自动检测与弹窗提醒（类 Beyond Compare 体验，Windows & macOS 双端支持）**：自动监测当前对比文件在 Excel、Word、编辑器或脚本中的外部保存修改（内置 350ms 写入落盘防抖，原生兼容 Excel/Word 临时文件原子替换保存、网络共享目录，以及 Windows 下文件仍在 Excel 打开时的 `FileShare.ReadWrite` 共享锁读取）；检测到更新后自动弹窗展示变更文件与保存时间，支持**保留当前滚动位置、工作表（Sheet）、列隐藏/顺序/忽略配置与搜索状态**一键刷新、**暂不刷新**（顶栏切换为 `● ↻ 刷新 (有更新)` 橙色高亮提醒且同一版本不重复打扰）、以及**本次会话自动无感刷新**。
 - **自动保存对比历史**：所有对比过的文件对自动持久化记录（Windows 存储于 `%APPDATA%\DocCompare`，macOS 存储于 `~/Library/Application Support/DocCompare`），打开首页或按 `⇧⌘H` / `Ctrl+Shift+H` 即可一键点击恢复对比数据，支持 `★` 星标收藏置顶。
-- **优先读取磁盘最新修改 + 快照兜底**：点击历史记录或按 `⌘R` / `Ctrl+R`（`↻ 刷新`）自动重读磁盘最新保存文件；若原文件已移动或是剪贴板粘贴对比，则自动使用本地快照还原。
+- **优先读取磁盘最新修改 + 快照兜底**：点击历史记录或按 `⌘R` / `Ctrl+R` / `F5`（`↻ 刷新`）自动重读磁盘最新保存文件；若原文件已移动或是剪贴板粘贴对比，则自动使用本地快照还原。
 
 ### 6. GitHub 自动检测与一键在线升级（Windows & macOS 双端支持）
 - 启动时后台静默检测 GitHub 最新 Release（也可点击菜单栏 **检查更新...** `⌘U` / `Ctrl+U`），支持 SHA-256 完整性校验与软件内一键下载、自动替换重启升级（Windows 端全面适配 `125% ~ 250%` 高分屏 DPI 自适应缩放）。
@@ -106,17 +107,17 @@
 需要 Windows 10/11、.NET 8 SDK 与 Inno Setup 6：
 
 ```powershell
-pwsh -ExecutionPolicy Bypass -File ./windows/build_win.ps1 -Version 1.6.4
+pwsh -ExecutionPolicy Bypass -File ./windows/build_win.ps1 -Version 1.6.5
 ```
 
-构建产物位于 `dist/` 目录（包含 `DocCompare-1.6.4-Windows-x64-Setup.exe` 与 `DocCompare-1.6.4-Windows-x64.zip`）。
+构建产物位于 `dist/` 目录（包含 `DocCompare-1.6.5-Windows-x64-Setup.exe` 与 `DocCompare-1.6.5-Windows-x64.zip`）。
 
 ### macOS (Universal)
 需要 macOS 13.0+ 及 Xcode Command Line Tools (`swiftc`)：
 
 ```bash
 chmod +x macos/build_app.sh
-./macos/build_app.sh 1.6.4
+./macos/build_app.sh 1.6.5
 ```
 
 构建产物位于 `dist/` 目录（包含 `DocCompare.app`、`.dmg` 安装包、`.app.zip` 与离线网页包）。
