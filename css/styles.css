@@ -1370,6 +1370,7 @@ table.diff-grid thead th.rownum-col:hover {
 }
 
 .col-title {
+  min-width: calc(28px * var(--z, 1));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1381,6 +1382,27 @@ table.diff-grid thead th.rownum-col:hover {
   border-radius: 50%;
   background: #f59e0b;
   flex-shrink: 0;
+}
+
+.col-ignored-tag {
+  font-size: calc(10px * var(--z, 1));
+  padding: 0 calc(5px * var(--z, 1));
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-weight: 500;
+  line-height: 1.45;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+[data-theme="dark"] .col-ignored-tag {
+  color: #94a3b8;
+}
+
+table.diff-grid thead th.col-is-ignored .col-title {
+  opacity: 0.78;
 }
 
 /* Column Drag Resize Handle */
@@ -1488,8 +1510,10 @@ th.draggable-col-th:hover .col-hide-btn {
 .col-manager-popover {
   position: absolute;
   top: calc(100% + 6px);
-  left: 0;
-  width: 320px;
+  right: 0;
+  left: auto;
+  width: 356px;
+  max-width: calc(100vw - 16px);
   max-height: 420px;
   background: var(--bg-panel);
   border: 1px solid var(--border);
@@ -1558,6 +1582,34 @@ th.draggable-col-th:hover .col-hide-btn {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.col-mgr-ignore-btn {
+  border: 1px solid var(--border-light);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border-radius: 4px;
+  height: 20px;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: all 0.12s;
+}
+
+.col-mgr-ignore-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.col-mgr-ignore-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .col-mgr-move-btns {
@@ -1653,6 +1705,26 @@ td.cell-added {
 }
 td.cell-missing-row {
   background: var(--diff-empty-bg) !important;
+}
+
+td.cell-ignored-diff {
+  color: var(--text-muted);
+}
+
+[data-theme="dark"] td.cell-ignored-diff {
+  color: #94a3b8;
+}
+
+td.cell-ignored-diff .ignored-old-val {
+  color: var(--text-muted);
+  opacity: 0.78;
+}
+
+td.cell-ignored-diff .ignored-arrow {
+  color: var(--text-muted);
+  opacity: 0.72;
+  font-family: var(--font-mono);
+  font-size: 0.92em;
 }
 
 tr.diff-target-active > td {

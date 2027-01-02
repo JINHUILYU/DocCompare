@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.6.3)'
+        description: 'Release tag (e.g. v1.6.4)'
         required: true
-        default: 'v1.6.3'
+        default: 'v1.6.4'
 
 permissions:
   contents: write
@@ -97,12 +97,12 @@ jobs:
           notes = f"""## DocCompare {tag} — Windows & macOS 原生双平台发布
 
           ### 本次更新亮点
-          - **新增「跳转到指定行 / Excel 单元格」功能（`↳ 跳转行` / `Ctrl+L` / `⌘L` / 点击表头 `#`）**：采用符合主流直觉的「置顶第一行优先 + 自然底边停靠（无多余留白）」定位策略；支持按右侧（新版）/左侧（旧版）行号或 Excel 单元格坐标（如 `C120`、`F48`）精准跳转，兼容全角数字与中文输入法回车，并在「只看差异」或「过滤」视图下自动穿透展开上下文。
-          - **修复 Windows 高分屏（`125% ~ 250%` DPI）下「检查更新」弹窗与下载进度窗按钮裁切问题**：全面改用 DPI 自适应动态排版布局，完整展示所有按钮与版本号，支持窗口自由缩放，且更新日志默认置顶不再全选高亮。
+          - **全新四阶最优表格匹配引擎（v{ver}）**：支持自动探测多行标题/元信息区下方的真实列名行（同时完整保留顶部元信息行参与对比且行号与 Excel 1:1 对齐）；引入单调自增序号列识别、列词频反比（IDF）加权与结构化编号跨项排斥；采用 **Patience 唯一锚点 LIS + 宽带动态规划（Wide-Banded DP）** 并在同主键多子项内部按相似度对齐，彻底解决长表格多处增删行后的错位与误报增删问题。
+          - **新增一键「忽略序号顺延」与任意列「忽略此列差异」**（类似 Beyond Compare *Unimportant*）：自动识别并统计纯序号顺延行数，支持一键过滤顺延干扰，同时支持在表头右键菜单或 `☷ 列管理` 中将任意列设为忽略差异（保留文本柔和提示，不计入修改统计，绝不改动源文件）。
           - **Windows x64 + macOS Universal 原生双桌面端 & 跨平台网页离线包全量构建（v{ver}）**：
             - **Windows x64 原生桌面版**（基于 `.NET 8 WinForms + WebView2` 自包含单文件构建，无需预装 .NET 环境）：提供标准安装向导包 **`DocCompare-{ver}-Windows-x64-Setup.exe`**（支持无管理员权限安装、开始菜单与桌面快捷方式）与免安装绿色便携包 **`DocCompare-{ver}-Windows-x64.zip`**。
             - **macOS Universal 原生桌面版**（Apple Silicon `arm64` + Intel `x86_64` 通用架构）：提供 **`DocCompare-{ver}-macOS-universal.dmg`** 磁盘映像与 **`DocCompare-{ver}-macOS-universal.app.zip`** 应用包。
-            - **全平台核心对比体验**：Excel (`.xlsx/.csv/.tsv`) 多行单元格原生自动换行与智能防错位行列对齐、`15% ~ 200%` 真实列宽缩放与 `⇔ 一屏看全`、纯视图级自由隐藏列与表头拖拽移动列、VS Code + Beyond Compare 风格右侧双栏全景变更缩略图、Word (`.docx`) 结构化章节/内嵌表格对比、Markdown/JSON/代码对比、对比历史持久化与磁盘实时刷新（`Ctrl+R` / `⌘R`）、单文件离线 HTML 报告导出，以及 Windows & macOS 双端 **GitHub 新版本自动检测与一键 SHA-256 校验在线升级**。
+            - **全平台核心对比体验**：Excel (`.xlsx/.csv/.tsv`) 多行单元格原生自动换行与四阶智能防错位行列对齐、一键忽略序号顺延与任意列忽略差异、`15% ~ 200%` 真实列宽缩放与 `⇔ 一屏看全`、纯视图级自由隐藏列与表头拖拽移动列、跳转到指定行/单元格（`Ctrl+L` / `⌘L`）、VS Code + Beyond Compare 风格右侧双栏全景变更缩略图、Word (`.docx`) 结构化章节/内嵌表格对比、Markdown/JSON/代码对比、对比历史持久化与磁盘实时刷新（`Ctrl+R` / `⌘R`）、单文件离线 HTML 报告导出，以及 Windows & macOS 双端 **GitHub 新版本自动检测与一键 SHA-256 校验在线升级**。
 
           ### 安装包下载指南
           | 平台 | 推荐下载文件 | 说明 |

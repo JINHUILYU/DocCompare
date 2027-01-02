@@ -15,6 +15,7 @@
     wordWrap: true,
     onlyDiff: false,
     hideSameCols: false,
+    ignoreAutoSequence: false,
     ignoreWhitespace: false,
     prettyJson: true,
     hasHeader: true,
@@ -35,7 +36,7 @@
     isFitWidthActive: false,
     lastTableNaturalWidth: 0,
     showMinimap: true,
-    sheetColConfigs: new Map(), // sheetIdx -> { order: number[], hidden: Set<number> }
+    sheetColConfigs: new Map(), // sheetIdx -> { order: number[], hidden: Set<number>, ignored: Set<number> }
     gotoSide: 'right', // 'right' | 'left'
   };
 
@@ -66,6 +67,9 @@
     onlyDiffChip: document.getElementById('onlyDiffChip'),
     hideSameColsToggle: document.getElementById('hideSameColsToggle'),
     hideSameColsChip: document.getElementById('hideSameColsChip'),
+    ignoreSeqChip: document.getElementById('ignoreSeqChip'),
+    ignoreSeqToggle: document.getElementById('ignoreSeqToggle'),
+    ignoreSeqLabel: document.getElementById('ignoreSeqLabel'),
     ignoreWsToggle: document.getElementById('ignoreWsToggle'),
     ignoreWsChip: document.getElementById('ignoreWsChip'),
     prettyJsonToggle: document.getElementById('prettyJsonToggle'),
@@ -352,6 +356,9 @@
 
     el.tableControlsGroup.classList.toggle('hidden', !isTable);
     el.hideSameColsChip.classList.toggle('hidden', !isTable);
+    if (!isTable && el.ignoreSeqChip) {
+      el.ignoreSeqChip.classList.add('hidden');
+    }
     el.zoomFitBtn.classList.toggle('hidden', !isTable);
     el.sheetsBar.classList.toggle('hidden', !(isTable && state.pairedSheets.length > 1));
     el.docViewGroup.classList.toggle('hidden', !canStructuredDoc);
@@ -570,7 +577,12 @@
     const mod = stats.modifiedRows != null ? stats.modifiedRows : stats.modifiedBlocks || 0;
     const ins = stats.addedRows != null ? stats.addedRows : stats.addedBlocks || 0;
     const del = stats.removedRows != null ? stats.removedRows : stats.removedBlocks || 0;
-    const eq = stats.unchangedRows != null ? stats.unchangedRows : stats.unchangedBlocks || 0;
+    const eq =
+      stats.unchangedRows != null
+        ? stats.unchangedRows
+        : stats.equalRows != null
+        ? stats.equalRows
+        : stats.unchangedBlocks || 0;
     let html = '';
     if (extraNote) {
       html += `<span style="color:var(--text-muted);font-size:11.5px;margin-right:4px;">${escapeHtml(extraNote)}</span>`;
@@ -629,7 +641,8 @@
         continue;
       }
       const cIdx = col.colKey;
-      let maxVisualChars = Math.min(24, (col.title || '').length * 1.8 + 4);
+      const ignoredExtraChars = col.isIgnored ? 8 : 0;
+      let maxVisualChars = Math.min(30, (col.title || '').length * 1.8 + 4 + ignoredExtraChars);
       let maxTotalChars = 0;
 
       // Sample up to 250 rows to gauge ideal reading width
@@ -668,6 +681,10 @@
         } else {
           px = Math.max(92, Math.min(240, Math.round(maxVisualChars * 8.5 + 26)));
         }
+      }
+      if (col.isIgnored) {
+        const minIgnoredPx = preset === 'compact' ? 138 : 152;
+        if (px < minIgnoredPx) px = minIgnoredPx;
       }
       widths.set(col.colKey, px);
     }
@@ -1054,6 +1071,12 @@
   // View-Only Column Visibility & Drag-to-Reorder Management
   // (Strictly in-memory display transform — NEVER modifies source files)
   // =========================================================
+  function syncIgnoreAutoSeqUI(enabled) {
+    state.ignoreAutoSequence = Boolean(enabled);
+    if (el.ignoreSeqToggle) el.ignoreSeqToggle.checked = state.ignoreAutoSequence;
+    if (el.ignoreSeqChip) el.ignoreSeqChip.classList.toggle('checked', state.ignoreAutoSequence);
+  }
+
   function getActiveSheetColConfig(tableDiff) {
     const total = tableDiff && tableDiff.columns ? tableDiff.columns.length : 0;
     const sheetIdx = state.activeSheetIndex;
@@ -1062,9 +1085,17 @@
       cfg = {
         order: Array.from({ length: total }, (_, i) => i),
         hidden: new Set(),
+        ignored: new Set(),
       };
       state.sheetColConfigs.set(sheetIdx, cfg);
       return cfg;
+    }
+
+    if (!(cfg.hidden instanceof Set)) {
+      cfg.hidden = new Set(Array.isArray(cfg.hidden) ? cfg.hidden : []);
+    }
+    if (!(cfg.ignored instanceof Set)) {
+      cfg.ignored = new Set(Array.isArray(cfg.ignored) ? cfg.ignored : []);
     }
 
     // Reconcile order array if column count changed (e.g. toggling hasHeader)
@@ -1076,6 +1107,9 @@
     cfg.order = validOrder;
     for (const h of Array.from(cfg.hidden)) {
       if (h < 0 || h >= total) cfg.hidden.delete(h);
+    }
+    for (const ig of Array.from(cfg.ignored)) {
+      if (ig < 0 || ig >= total) cfg.ignored.delete(ig);
     }
     return cfg;
   }
@@ -1090,10 +1124,12 @@
   function serializeSheetColConfigs() {
     const obj = {};
     state.sheetColConfigs.forEach((cfg, sheetIdx) => {
-      if (cfg.hidden.size > 0 || !isDefaultColOrder(cfg.order)) {
+      const ignoredArr = Array.from(cfg.ignored || []);
+      if (cfg.hidden.size > 0 || ignoredArr.length > 0 || !isDefaultColOrder(cfg.order)) {
         obj[sheetIdx] = {
           order: cfg.order.slice(),
           hidden: Array.from(cfg.hidden),
+          ignored: ignoredArr,
         };
       }
     });
@@ -1110,6 +1146,7 @@
       state.sheetColConfigs.set(idx, {
         order: Array.isArray(item.order) ? item.order.slice() : [],
         hidden: new Set(Array.isArray(item.hidden) ? item.hidden : []),
+        ignored: new Set(Array.isArray(item.ignored) ? item.ignored : []),
       });
     }
   }
@@ -1120,6 +1157,7 @@
         layout: state.layout,
         docView: state.docView,
         zoom: state.zoomLevel,
+        ignoreAutoSequence: state.ignoreAutoSequence,
         colConfigs: serializeSheetColConfigs(),
       });
     }
@@ -1127,7 +1165,13 @@
 
   function applyColViewChange() {
     closeColContextMenu();
-    recomputeAndRender(false, false, { preserveViewport: !state.searchQuery });
+    recomputeAndRender(
+      false,
+      false,
+      !state.searchQuery
+        ? { preserveViewport: true }
+        : { preserveHitIndex: getActiveSearchHitIndex() }
+    );
     if (!el.colManagerPopover.classList.contains('hidden') && state.currentResult && state.currentResult.mode === 'table') {
       renderColManagerPopoverList(state.currentResult);
     }
@@ -1139,6 +1183,28 @@
     const cfg = getActiveSheetColConfig(state.currentResult);
     if (hide) cfg.hidden.add(colKey);
     else cfg.hidden.delete(colKey);
+    applyColViewChange();
+  }
+
+  function setColumnDiffIgnored(colKey, shouldIgnore) {
+    if (!state.currentResult || state.currentResult.mode !== 'table') return;
+    const tableDiff = state.currentResult;
+    const cfg = getActiveSheetColConfig(tableDiff);
+    const col = tableDiff.columns[colKey];
+    if (!col) return;
+
+    if (shouldIgnore) {
+      if (col.isAutoSequence) {
+        syncIgnoreAutoSeqUI(true);
+      } else {
+        cfg.ignored.add(colKey);
+      }
+    } else {
+      cfg.ignored.delete(colKey);
+      if (col.isAutoSequence && state.ignoreAutoSequence) {
+        syncIgnoreAutoSeqUI(false);
+      }
+    }
     applyColViewChange();
   }
 
@@ -1154,12 +1220,15 @@
     applyColViewChange();
   }
 
-  function resetSheetColumns(resetHidden, resetOrder) {
+  function resetSheetColumns(resetHidden, resetOrder, resetIgnored) {
     if (!state.currentResult || state.currentResult.mode !== 'table') return;
     const cfg = getActiveSheetColConfig(state.currentResult);
     if (resetHidden) cfg.hidden.clear();
     if (resetOrder) {
       cfg.order = Array.from({ length: state.currentResult.columns.length }, (_, i) => i);
+    }
+    if (resetIgnored && cfg.ignored) {
+      cfg.ignored.clear();
     }
     applyColViewChange();
   }
@@ -1216,9 +1285,28 @@
   function updateColManagerButtonBadge(tableDiff, visibleCount) {
     const total = tableDiff.columns.length;
     const cfg = getActiveSheetColConfig(tableDiff);
-    const isCustom = cfg.hidden.size > 0 || !isDefaultColOrder(cfg.order);
+    const hasManualIgnored = Boolean(cfg.ignored && cfg.ignored.size > 0);
+    const isCustom = cfg.hidden.size > 0 || hasManualIgnored || !isDefaultColOrder(cfg.order);
     el.colManagerCount.textContent = `(${visibleCount}/${total})`;
     el.colManagerBtn.classList.toggle('customized', isCustom);
+  }
+
+  function positionColManagerPopover() {
+    if (!el.colManagerPopover || el.colManagerPopover.classList.contains('hidden')) return;
+    el.colManagerPopover.style.left = '';
+    el.colManagerPopover.style.right = '';
+    const rect = el.colManagerPopover.getBoundingClientRect();
+    const anchorRect = el.colManagerAnchor
+      ? el.colManagerAnchor.getBoundingClientRect()
+      : rect;
+    const margin = 8;
+    if (rect.left < margin) {
+      el.colManagerPopover.style.right = 'auto';
+      el.colManagerPopover.style.left = `${Math.round(margin - anchorRect.left)}px`;
+    } else if (rect.right > window.innerWidth - margin) {
+      el.colManagerPopover.style.left = 'auto';
+      el.colManagerPopover.style.right = `${Math.round(anchorRect.right - (window.innerWidth - margin))}px`;
+    }
   }
 
   function renderColManagerPopoverList(tableDiff) {
@@ -1231,7 +1319,13 @@
       const col = tableDiff.columns[colKey];
       if (!col) return;
       const isHidden = cfg.hidden.has(colKey);
-      const dot = col.hasDiff ? '<span class="col-diff-dot" title="该列存在差异"></span>' : '';
+      const isAutoSeqIgnored = Boolean(col.isAutoSequence && state.ignoreAutoSequence);
+      const isManualIgnored = cfg.ignored.has(colKey);
+      const isColIgnored = Boolean(col.isIgnored) || isAutoSeqIgnored || isManualIgnored;
+      const dot = !isColIgnored && col.hasDiff ? '<span class="col-diff-dot" title="该列存在差异"></span>' : '';
+      const ignoreBtnTitle = isColIgnored
+        ? '已忽略该列差异（点击恢复检测差异）'
+        : '忽略此列差异（不计入修改统计）';
       html += `<div class="col-manager-row ${isHidden ? 'is-hidden-col' : ''}" data-mgr-col="${colKey}">
         <label class="col-mgr-check" title="${escapeHtml(col.title)}">
           <input type="checkbox" data-mgr-toggle="${colKey}" ${isHidden ? '' : 'checked'} />
@@ -1239,6 +1333,7 @@
           ${dot}
           <span class="col-mgr-label">${escapeHtml(col.title)}</span>
         </label>
+        <button type="button" class="col-mgr-ignore-btn ${isColIgnored ? 'active' : ''}" data-mgr-ignore="${colKey}" title="${ignoreBtnTitle}">${isColIgnored ? '已忽略' : '忽略差异'}</button>
         <div class="col-mgr-move-btns">
           <button type="button" class="col-mgr-move-btn" data-mgr-up="${colKey}" ${idx === 0 ? 'disabled' : ''} title="向前移动一列">↑</button>
           <button type="button" class="col-mgr-move-btn" data-mgr-down="${colKey}" ${idx === total - 1 ? 'disabled' : ''} title="向后移动一列">↓</button>
@@ -1252,6 +1347,20 @@
       cb.addEventListener('change', () => {
         const k = parseInt(cb.getAttribute('data-mgr-toggle'), 10);
         setColumnManualHidden(k, !cb.checked);
+      });
+    });
+
+    el.colManagerList.querySelectorAll('[data-mgr-ignore]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const k = parseInt(btn.getAttribute('data-mgr-ignore'), 10);
+        const col = tableDiff.columns[k];
+        if (!col) return;
+        const isIgnoredNow =
+          Boolean(col.isIgnored) ||
+          Boolean(col.isAutoSequence && state.ignoreAutoSequence) ||
+          cfg.ignored.has(k);
+        setColumnDiffIgnored(k, !isIgnoredNow);
       });
     });
 
@@ -1270,6 +1379,8 @@
         moveColumnInManagerOrder(k, 1);
       });
     });
+
+    positionColManagerPopover();
   }
 
   function closeColContextMenu() {
@@ -1285,10 +1396,18 @@
     const cfg = getActiveSheetColConfig(tableDiff);
     const visKeys = visibleCols.map((c) => c.colKey);
     const visIdx = visKeys.indexOf(col.colKey);
-    const hasCustom = cfg.hidden.size > 0 || !isDefaultColOrder(cfg.order);
+    const isAutoSeqIgnored = Boolean(col.isAutoSequence && state.ignoreAutoSequence);
+    const isManualIgnored = cfg.ignored.has(col.colKey);
+    const isColIgnored = Boolean(col.isIgnored) || isAutoSeqIgnored || isManualIgnored;
+    const hasCustom =
+      cfg.hidden.size > 0 || cfg.ignored.size > 0 || !isDefaultColOrder(cfg.order);
     const shortTitle = col.title.length > 14 ? col.title.slice(0, 14) + '…' : col.title;
 
     el.colContextMenu.innerHTML = `
+      <button type="button" class="col-ctx-item" data-ctx-act="toggleIgnore">
+        <span>${isColIgnored ? '✓ 恢复检测此列差异' : '⊘ 忽略此列差异（不计入修改）'}</span>
+      </button>
+      <div class="col-ctx-sep"></div>
       <button type="button" class="col-ctx-item" data-ctx-act="hide">
         <span>隐藏列 [${col.letter}] ${escapeHtml(shortTitle)}</span>
       </button>
@@ -1315,8 +1434,8 @@
     `;
 
     el.colContextMenu.classList.remove('hidden');
-    const menuW = el.colContextMenu.offsetWidth || 210;
-    const menuH = el.colContextMenu.offsetHeight || 230;
+    const menuW = el.colContextMenu.offsetWidth || 220;
+    const menuH = el.colContextMenu.offsetHeight || 260;
     const left = Math.max(6, Math.min(window.innerWidth - menuW - 6, clientX));
     const top = Math.max(6, Math.min(window.innerHeight - menuH - 6, clientY));
     el.colContextMenu.style.left = `${left}px`;
@@ -1326,13 +1445,14 @@
       item.addEventListener('click', (e) => {
         e.stopPropagation();
         const act = item.getAttribute('data-ctx-act');
-        if (act === 'hide') setColumnManualHidden(col.colKey, true);
+        if (act === 'toggleIgnore') setColumnDiffIgnored(col.colKey, !isColIgnored);
+        else if (act === 'hide') setColumnManualHidden(col.colKey, true);
         else if (act === 'onlyThisAndDiff') keepOnlyColumnAndDiffs(col.colKey);
         else if (act === 'moveLeft') moveVisibleColumnStep(col.colKey, 'left', visibleCols);
         else if (act === 'moveRight') moveVisibleColumnStep(col.colKey, 'right', visibleCols);
         else if (act === 'moveFirst') moveVisibleColumnStep(col.colKey, 'first', visibleCols);
         else if (act === 'moveLast') moveVisibleColumnStep(col.colKey, 'last', visibleCols);
-        else if (act === 'resetAll') resetSheetColumns(true, true);
+        else if (act === 'resetAll') resetSheetColumns(true, true, true);
       });
     });
   }
@@ -1506,14 +1626,21 @@
     const theadStyleAttr = allowColOps ? ' style="position:sticky;top:0;z-index:6;"' : '';
     let thead = `<thead${theadStyleAttr}><tr data-sync-row="head"><th class="rownum-col col-rownum"${rnTitleAttr}>#</th>`;
     for (const col of visibleCols) {
-      const dot = col.hasDiff ? '<span class="col-diff-dot" title="该列存在差异"></span>' : '';
+      const isIgnored = Boolean(col.isIgnored);
+      const dot = !isIgnored && col.hasDiff ? '<span class="col-diff-dot" title="该列存在差异"></span>' : '';
+      const ignoredTag = isIgnored
+        ? '<span class="col-ignored-tag" title="该列差异已忽略，不计入修改统计">忽略差异</span>'
+        : '';
       const statusBadge =
         col.status === 'left-only'
           ? '<span class="slot-tag left" style="font-size:10px;padding:0 4px;">删列</span>'
           : col.status === 'right-only'
           ? '<span class="slot-tag right" style="font-size:10px;padding:0 4px;">新列</span>'
           : '';
-      const dragCls = allowColOps ? 'class="draggable-col-th"' : '';
+      const thClasses = [];
+      if (allowColOps) thClasses.push('draggable-col-th');
+      if (isIgnored) thClasses.push('col-is-ignored');
+      const dragCls = thClasses.length > 0 ? `class="${thClasses.join(' ')}"` : '';
       const thKeyAttr = allowColOps ? `data-th-col-key="${col.colKey}"` : '';
       const tipSuffix = allowColOps
         ? '（按住左右拖动可移动列，右键更多操作，拖右边缘调宽；不修改源文件）'
@@ -1528,6 +1655,7 @@
           ${dot}
           ${statusBadge}
           <span class="col-title">${renderTextWithQueryHighlight(col.title, query)}</span>
+          ${ignoredTag}
           ${hideBtnHtml}
         </div>
         <div class="col-resizer" data-col-key="${col.colKey}"></div>
@@ -1622,9 +1750,33 @@
         }
 
         let tdClass = '';
+        let tdTitleAttr = '';
         let cellHtml = '';
 
-        if (modeSide === 'unified') {
+        if (modeSide === 'left' && col.status === 'right-only') {
+          tdClass = 'cell-missing-row';
+        } else if (modeSide === 'right' && col.status === 'left-only') {
+          tdClass = 'cell-missing-row';
+        } else if (cell && cell.isIgnoredDiff) {
+          tdClass = 'cell-ignored-diff';
+          tdTitleAttr = ` title="已忽略此列差异：${escapeHtml(cell.valA || '空')} → ${escapeHtml(cell.valB || '空')}"`;
+          if (modeSide === 'unified') {
+            const hasA = Boolean(cell.valA);
+            const hasB = Boolean(cell.valB);
+            if (hasA && hasB) {
+              cellHtml = `<span class="ignored-old-val">${renderTextWithQueryHighlight(cell.valA, query)}</span><span class="ignored-arrow"> → </span><span>${renderTextWithQueryHighlight(cell.valB, query)}</span>`;
+            } else if (hasB) {
+              cellHtml = `<span>${renderTextWithQueryHighlight(cell.valB, query)}</span>`;
+            } else if (hasA) {
+              cellHtml = `<span class="ignored-old-val">${renderTextWithQueryHighlight(cell.valA, query)}</span>`;
+            }
+          } else {
+            cellHtml = renderTextWithQueryHighlight(
+              modeSide === 'left' ? cell.valA : cell.valB,
+              query
+            );
+          }
+        } else if (modeSide === 'unified') {
           if (cell.status === 'modified') {
             tdClass = 'cell-modified';
             cellHtml = renderTokensHtml(cell.tokens, 'unified', query);
@@ -1638,9 +1790,7 @@
             cellHtml = renderTextWithQueryHighlight(cell.valB || cell.valA, query);
           }
         } else if (modeSide === 'left') {
-          if (col.status === 'right-only') {
-            tdClass = 'cell-missing-row';
-          } else if (cell.status === 'modified') {
+          if (cell.status === 'modified') {
             tdClass = 'cell-modified';
             cellHtml = renderTokensHtml(cell.tokens, 'left', query);
           } else if (cell.status === 'removed') {
@@ -1650,9 +1800,7 @@
             cellHtml = renderTextWithQueryHighlight(cell.valA, query);
           }
         } else {
-          if (col.status === 'left-only') {
-            tdClass = 'cell-missing-row';
-          } else if (cell.status === 'modified') {
+          if (cell.status === 'modified') {
             tdClass = 'cell-modified';
             cellHtml = renderTokensHtml(cell.tokens, 'right', query);
           } else if (cell.status === 'added') {
@@ -1663,7 +1811,7 @@
           }
         }
 
-        tbody += `<td class="${tdClass}"><div class="cell-body">${cellHtml}</div></td>`;
+        tbody += `<td class="${tdClass}"${tdTitleAttr}><div class="cell-body">${cellHtml}</div></td>`;
       }
       tbody += '</tr>';
     }
@@ -1704,7 +1852,28 @@
 
     updateColManagerButtonBadge(tableDiff, visibleCols.length);
 
+    if (el.ignoreSeqChip) {
+      const hasAutoSeq = Boolean(tableDiff.hasAutoSequenceCol);
+      el.ignoreSeqChip.classList.toggle('hidden', !hasAutoSeq);
+      el.ignoreSeqChip.classList.toggle('checked', state.ignoreAutoSequence);
+    }
+    if (el.ignoreSeqToggle) {
+      el.ignoreSeqToggle.checked = state.ignoreAutoSequence;
+    }
+    if (el.ignoreSeqLabel) {
+      const seqCnt = tableDiff.seqOnlyModCount || 0;
+      el.ignoreSeqLabel.textContent =
+        seqCnt > 0 ? `忽略序号顺延 (${seqCnt})` : '忽略序号顺延';
+    }
+
     const notes = [];
+    if (tableDiff.detectedHeaderRowNum && tableDiff.detectedHeaderRowNum > 1) {
+      notes.push(`已识别第 ${tableDiff.detectedHeaderRowNum} 行为列名`);
+    }
+    const ignoredColCount = allCols.filter((c) => c.isIgnored).length;
+    if (ignoredColCount > 0) {
+      notes.push(`已忽略 ${ignoredColCount} 列差异`);
+    }
     if (manualHiddenCount > 0) notes.push(`手动隐藏 ${manualHiddenCount} 列`);
     if (autoSameHiddenCount > 0) notes.push(`隐藏无差异 ${autoSameHiddenCount} 列`);
     if (!isDefaultColOrder(cfg.order)) notes.push('已调整列序');
@@ -2655,8 +2824,12 @@
         }
       }
 
-      // Special case: Row 1 when hasHeader is true -> scroll cleanly to top header
-      if (state.hasHeader && parsed.rowNum === 1) {
+      // Special case: Row 1 when hasHeader is true (and Row 1 was consumed as header) -> scroll cleanly to top header
+      if (
+        state.hasHeader &&
+        parsed.rowNum === 1 &&
+        !rows.some((r) => r.rowNumA === 1 || r.rowNumB === 1)
+      ) {
         dismissGotoPopoverBeforeScroll();
         if (colVisibilityChanged) {
           recomputeAndRender(false, false, { autoFocusFirst: false });
@@ -3181,15 +3354,27 @@
     };
 
     if (mode === 'table') {
+      const buildSheetDiffOpts = (sIdx) =>
+        Object.assign({}, diffOpts, {
+          ignoreAutoSequence: state.ignoreAutoSequence,
+          ignoredColKeys: state.sheetColConfigs.has(sIdx)
+            ? state.sheetColConfigs.get(sIdx).ignored
+            : null,
+        });
+
       if (recomputeAllSheets || state.pairedSheets.length === 0) {
         state.pairedSheets = buildPairedSheets(state.leftDoc, state.rightDoc);
-        state.pairedSheets.forEach((sh) => {
-          sh.diffCache = diffTables(sh.rowsA, sh.rowsB, diffOpts);
+        state.pairedSheets.forEach((sh, sIdx) => {
+          sh.diffCache = diffTables(sh.rowsA, sh.rowsB, buildSheetDiffOpts(sIdx));
         });
       } else {
         const activeSh = state.pairedSheets[state.activeSheetIndex];
         if (activeSh) {
-          activeSh.diffCache = diffTables(activeSh.rowsA, activeSh.rowsB, diffOpts);
+          activeSh.diffCache = diffTables(
+            activeSh.rowsA,
+            activeSh.rowsB,
+            buildSheetDiffOpts(state.activeSheetIndex)
+          );
         }
       }
 
@@ -3271,6 +3456,7 @@
         layout: state.layout,
         docView: state.docView,
         zoom: state.zoomLevel,
+        ignoreAutoSequence: state.ignoreAutoSequence,
         colConfigs: serializeSheetColConfigs(),
       });
     }
@@ -3435,6 +3621,9 @@
     if (meta && meta.prefs) {
       if (meta.prefs.colConfigs) {
         hydrateSheetColConfigs(meta.prefs.colConfigs);
+      }
+      if (typeof meta.prefs.ignoreAutoSequence === 'boolean') {
+        syncIgnoreAutoSeqUI(meta.prefs.ignoreAutoSequence);
       }
       if (meta.prefs.layout && (meta.prefs.layout === 'split' || meta.prefs.layout === 'unified')) {
         state.layout = meta.prefs.layout;
@@ -3848,6 +4037,7 @@ html, body { overflow: auto !important; height: auto !important; }
           !state.searchQuery &&
           (prop === 'onlyDiff' ||
             prop === 'hideSameCols' ||
+            prop === 'ignoreAutoSequence' ||
             prop === 'ignoreWhitespace' ||
             prop === 'prettyJson');
         recomputeAndRender(
@@ -3857,12 +4047,25 @@ html, body { overflow: auto !important; height: auto !important; }
             ? { preserveViewport: true }
             : { preserveHitIndex: getActiveSearchHitIndex() }
         );
+        if (prop === 'ignoreAutoSequence') {
+          if (
+            !el.colManagerPopover.classList.contains('hidden') &&
+            state.currentResult &&
+            state.currentResult.mode === 'table'
+          ) {
+            renderColManagerPopoverList(state.currentResult);
+          }
+          persistCurrentViewPrefsToHistory();
+        }
       });
     }
 
     bindChipToggle(el.wrapToggle, el.wrapChip, 'wordWrap', false);
     bindChipToggle(el.onlyDiffToggle, el.onlyDiffChip, 'onlyDiff', false);
     bindChipToggle(el.hideSameColsToggle, el.hideSameColsChip, 'hideSameCols', false);
+    if (el.ignoreSeqToggle && el.ignoreSeqChip) {
+      bindChipToggle(el.ignoreSeqToggle, el.ignoreSeqChip, 'ignoreAutoSequence', false);
+    }
     bindChipToggle(el.ignoreWsToggle, el.ignoreWsChip, 'ignoreWhitespace', true);
     bindChipToggle(el.prettyJsonToggle, el.prettyJsonChip, 'prettyJson', false);
     bindChipToggle(el.minimapToggle, el.minimapChip, 'showMinimap', false);
@@ -3894,6 +4097,7 @@ html, body { overflow: auto !important; height: auto !important; }
       if (willOpen && state.currentResult && state.currentResult.mode === 'table') {
         renderColManagerPopoverList(state.currentResult);
         el.colManagerPopover.classList.remove('hidden');
+        positionColManagerPopover();
       } else {
         el.colManagerPopover.classList.add('hidden');
       }
@@ -4393,6 +4597,9 @@ html, body { overflow: auto !important; height: auto !important; }
     });
 
     window.addEventListener('resize', () => {
+      if (el.colManagerPopover && !el.colManagerPopover.classList.contains('hidden')) {
+        positionColManagerPopover();
+      }
       if (state.isFitWidthActive && resolveComparisonMode() === 'table') {
         fitColumnsExactlyToViewport();
       } else if (resolveComparisonMode() === 'table' && state.layout === 'split') {
@@ -4769,7 +4976,7 @@ html, body { overflow: auto !important; height: auto !important; }
           el.minimapToggle.dispatchEvent(new Event('change'));
           break;
         case 'resetColumns':
-          resetSheetColumns(true, true);
+          resetSheetColumns(true, true, true);
           break;
       }
     },

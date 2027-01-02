@@ -47,11 +47,26 @@
 
   function parseCellRef(ref) {
     if (!ref) return null;
-    const m = /^([A-Za-z]+)(\d+)$/.exec(ref);
+    const m = /^\$?([A-Za-z]+)\$?(\d+)$/.exec(String(ref).trim());
     if (!m) return null;
     return {
       col: colLettersToIndex(m[1]),
       row: parseInt(m[2], 10) - 1,
+    };
+  }
+
+  function parseMergeRef(ref) {
+    if (!ref) return null;
+    const parts = String(ref).split(':');
+    if (parts.length !== 2) return null;
+    const a = parseCellRef(parts[0]);
+    const b = parseCellRef(parts[1]);
+    if (!a || !b) return null;
+    return {
+      r1: Math.min(a.row, b.row),
+      c1: Math.min(a.col, b.col),
+      r2: Math.max(a.row, b.row),
+      c2: Math.max(a.col, b.col),
     };
   }
 
@@ -161,7 +176,95 @@
   }
 
   /**
-   * Parse Excel (.xlsx / .xlsm) into { kind: 'table', fileName, sheets: [{ name, rows }] }
+   * Parse a single OOXML worksheet XML Document into { name, rows, merges }.
+   * Preserves non-duplicated merged cell values while recording 0-based merge bounds,
+   * and falls back to '=FORMULA' when <f> has formula text without a cached <v>.
+   */
+  function parseXlsxSheet(shDoc, sheetName, sharedStrings, xfIsDate) {
+    const sheetData = firstChildByLocalName(shDoc.documentElement, 'sheetData');
+    const rawRows = [];
+
+    if (sheetData) {
+      let nextRowIdx = 0;
+      for (const rowEl of childrenByLocalName(sheetData, 'row')) {
+        const rAttr = getAttr(rowEl, 'r');
+        const rowIdx = rAttr ? Math.max(0, parseInt(rAttr, 10) - 1) : nextRowIdx;
+        nextRowIdx = rowIdx + 1;
+        if (!rawRows[rowIdx]) rawRows[rowIdx] = [];
+        const rowArr = rawRows[rowIdx];
+
+        let nextColIdx = 0;
+        for (const cEl of childrenByLocalName(rowEl, 'c')) {
+          const ref = parseCellRef(getAttr(cEl, 'r'));
+          const colIdx = ref ? ref.col : nextColIdx;
+          nextColIdx = colIdx + 1;
+
+          const tAttr = getAttr(cEl, 't') || '';
+          const sAttr = getAttr(cEl, 's');
+          const styleIdx = sAttr != null ? parseInt(sAttr, 10) : -1;
+          const vEl = firstChildByLocalName(cEl, 'v');
+          const vText = vEl ? vEl.textContent || '' : '';
+
+          let val = '';
+          if (tAttr === 's') {
+            if (vText !== '') {
+              const sstIdx = parseInt(vText, 10);
+              val = Number.isFinite(sstIdx) && sharedStrings[sstIdx] != null ? sharedStrings[sstIdx] : '';
+            }
+          } else if (tAttr === 'inlineStr') {
+            const isEl = firstChildByLocalName(cEl, 'is');
+            val = extractExcelRichText(isEl);
+          } else if (tAttr === 'b') {
+            if (vText !== '') {
+              val = vText === '1' || vText.toLowerCase() === 'true' ? 'TRUE' : 'FALSE';
+            }
+          } else if (tAttr === 'str' || tAttr === 'e') {
+            if (vText !== '') {
+              val = normalizeNewlines(vText);
+            }
+          } else if (vText !== '') {
+            if (styleIdx >= 0 && xfIsDate[styleIdx] && !Number.isNaN(Number(vText))) {
+              val = excelSerialToDateString(Number(vText));
+            } else {
+              val = formatCleanNumber(vText);
+            }
+          }
+
+          if (val === '' && vText === '') {
+            const fEl = firstChildByLocalName(cEl, 'f');
+            if (fEl) {
+              const formulaText = normalizeNewlines(fEl.textContent || '').trim();
+              if (formulaText !== '') {
+                val = formulaText.startsWith('=') ? formulaText : '=' + formulaText;
+              }
+            }
+          }
+
+          rowArr[colIdx] = val;
+        }
+      }
+    }
+
+    const merges = [];
+    const mergeCellsEl = firstChildByLocalName(shDoc.documentElement, 'mergeCells');
+    if (mergeCellsEl) {
+      for (const mcEl of childrenByLocalName(mergeCellsEl, 'mergeCell')) {
+        const parsedMerge = parseMergeRef(getAttr(mcEl, 'ref'));
+        if (parsedMerge) {
+          merges.push(parsedMerge);
+        }
+      }
+    }
+
+    return {
+      name: sheetName,
+      rows: trimEmptyEdges(rawRows),
+      merges,
+    };
+  }
+
+  /**
+   * Parse Excel (.xlsx / .xlsm) into { kind: 'table', fileName, sheets: [{ name, rows, merges }] }
    */
   async function parseXlsx(arrayBuffer, fileName) {
     const zip = await openZip(arrayBuffer);
@@ -254,59 +357,7 @@
       if (!zip.has(entry.path)) continue;
       const shDoc = await zip.readXml(entry.path);
       if (!shDoc || !shDoc.documentElement) continue;
-      const sheetData = firstChildByLocalName(shDoc.documentElement, 'sheetData');
-      const rawRows = [];
-
-      if (sheetData) {
-        let nextRowIdx = 0;
-        for (const rowEl of childrenByLocalName(sheetData, 'row')) {
-          const rAttr = getAttr(rowEl, 'r');
-          const rowIdx = rAttr ? Math.max(0, parseInt(rAttr, 10) - 1) : nextRowIdx;
-          nextRowIdx = rowIdx + 1;
-          if (!rawRows[rowIdx]) rawRows[rowIdx] = [];
-          const rowArr = rawRows[rowIdx];
-
-          let nextColIdx = 0;
-          for (const cEl of childrenByLocalName(rowEl, 'c')) {
-            const ref = parseCellRef(getAttr(cEl, 'r'));
-            const colIdx = ref ? ref.col : nextColIdx;
-            nextColIdx = colIdx + 1;
-
-            const tAttr = getAttr(cEl, 't') || '';
-            const sAttr = getAttr(cEl, 's');
-            const styleIdx = sAttr != null ? parseInt(sAttr, 10) : -1;
-            const vEl = firstChildByLocalName(cEl, 'v');
-            const vText = vEl ? vEl.textContent || '' : '';
-
-            let val = '';
-            if (tAttr === 's') {
-              const sstIdx = parseInt(vText, 10);
-              val = Number.isFinite(sstIdx) && sharedStrings[sstIdx] != null ? sharedStrings[sstIdx] : '';
-            } else if (tAttr === 'inlineStr') {
-              const isEl = firstChildByLocalName(cEl, 'is');
-              val = extractExcelRichText(isEl);
-            } else if (tAttr === 'b') {
-              val = vText === '1' || vText.toLowerCase() === 'true' ? 'TRUE' : 'FALSE';
-            } else if (tAttr === 'str' || tAttr === 'e') {
-              val = normalizeNewlines(vText);
-            } else {
-              if (vText !== '') {
-                if (styleIdx >= 0 && xfIsDate[styleIdx] && !Number.isNaN(Number(vText))) {
-                  val = excelSerialToDateString(Number(vText));
-                } else {
-                  val = formatCleanNumber(vText);
-                }
-              }
-            }
-            rowArr[colIdx] = val;
-          }
-        }
-      }
-
-      sheets.push({
-        name: entry.name,
-        rows: trimEmptyEdges(rawRows),
-      });
+      sheets.push(parseXlsxSheet(shDoc, entry.name, sharedStrings, xfIsDate));
     }
 
     return {
@@ -827,9 +878,11 @@
 
   global.DocParsers = {
     parseFileInput,
+    parseXlsxSheet,
     parseDelimitedText,
     parseMarkdownBlocks,
     indexToColLetters,
+    parseMergeRef,
     normalizeNewlines,
   };
 })(window);
